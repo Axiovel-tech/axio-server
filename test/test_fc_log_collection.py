@@ -10,7 +10,6 @@ import trio
 
 from flockwave.server.ext.mavlink.ftp import MAVFTPErrorCode, MAVFTPOpCode
 from flockwave.server.ext.mavlink.log_collection import collect as collect_module
-from flockwave.server.ext.mavlink.log_collection.cli import ServerSession
 from flockwave.server.ext.mavlink.log_collection.collect import (
     CollectRequest,
     Refused,
@@ -478,23 +477,3 @@ async def test_manifest_omits_a_copy_that_no_longer_matches(
     assert not (await run(fc, tmp_path, latest=2))["complete"]
     manifest = json.loads((directory / "manifest.json").read_text())
     assert [f["file"] for f in manifest["files"]] == ["00000002.BIN"]
-
-
-def test_server_session_matches_early_async_messages_to_receipts(capsys):
-    session = ServerSession.__new__(ServerSession)
-    session._uavs = ["03", "04"]
-    session.receipts, session.results = {}, {}
-    session._accept({"receipt": {"03": "r1"}, "error": {"04": "no such UAV"}})
-    session._handle(
-        {
-            "type": "ASYNC-ST",
-            "id": "r1",
-            "progress": {"object": {"phase": "transferring"}},
-        }
-    )
-    session._handle({"type": "ASYNC-RESP", "id": "r1", "result": {"complete": True}})
-    assert session.results == {
-        "03": {"complete": True},
-        "04": {"complete": False, "error": "no such UAV"},
-    }
-    assert '"phase":"transferring"' in capsys.readouterr().out

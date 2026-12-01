@@ -14,10 +14,8 @@ from pathlib import Path
 from typing import cast
 
 import trio
-from flockwave.channels import ParserChannel
-from flockwave.encoders.json import create_json_encoder
-from flockwave.parsers.json import create_json_parser
 
+from ..flockwave_client import FlockwaveClient, Reply
 from .collect import CollectRequest
 from .runner import collect_with_status
 from .transport import DirectTransport
@@ -25,7 +23,6 @@ from .transport import DirectTransport
 __all__ = ("main",)
 
 _COMMAND = "__fc_log_collect"
-_REQUEST_ID = "fc-logs-1"
 
 
 def emit(event: str, **data: object) -> None:
@@ -124,84 +121,17 @@ async def collect_direct(
     return receipt
 
 
-class ServerSession:
-    """One OBJ-CMD for all UAVs and its asynchronous progress and results."""
-
-    def __init__(self, stream: trio.SocketStream, uavs: list[str]):
-        self._stream = stream
-        self._messages = ParserChannel(stream.receive_some, create_json_parser())
-        self._encode = create_json_encoder()
-        self._uavs = uavs
-        self.receipts: dict[str, str] = {}
-        self.results: dict[str, dict[str, object]] = {}
-
-    async def send(self, body: dict[str, object], identifier: str) -> None:
-        message = {"$fw.version": "1.0", "id": identifier, "body": body}
-        await self._stream.send_all(self._encode(message))
-
-    async def run(self, kwds: dict[str, object]) -> None:
-        await self.send(
-            {"type": "OBJ-CMD", "ids": self._uavs, "command": _COMMAND, "kwds": kwds},
-            _REQUEST_ID,
-        )
-        early: list[dict] = []
-        answered = False
-        while not answered or len(self.results) < len(self._uavs):
-            message = await self._messages.receive()
-            body = message["body"]
-            if message.get("refs") == _REQUEST_ID:
-                answered = True
-                self._accept(body)
-                for item in early:
-                    self._handle(item)
-            elif not answered:
-                early.append(body)
-            else:
-                self._handle(body)
-
-    async def cancel(self) -> None:
-        pending = [r for r, uid in self.receipts.items() if uid not in self.results]
-        if pending:
-            await self.send({"type": "ASYNC-CANCEL", "ids": pending}, "fc-logs-cancel")
-
-    def _accept(self, body: dict) -> None:
-        if body.get("type") == "ACK-NAK":
-            raise RuntimeError(body.get("reason", "server rejected the request"))
-        for uid, error in body.get("error", {}).items():
-            self.results[uid] = {"complete": False, "error": str(error)}
-        for uid, result in body.get("result", {}).items():
-            self.results[uid] = result
-        self.receipts = {
-            receipt: uid for uid, receipt in body.get("receipt", {}).items()
-        }
-        for uid in self._uavs:
-            if uid not in self.results and uid not in self.receipts.values():
-                self.results[uid] = {
-                    "complete": False,
-                    "error": "server omitted this UAV",
-                }
-
-    def _handle(self, body: dict) -> None:
-        kind = body.get("type")
-        if kind == "ASYNC-ST" and body.get("id") in self.receipts:
-            status = body.get("progress", {}).get("object")
-            if isinstance(status, dict):
-                emit("status", **status)
-        elif kind == "ASYNC-RESP" and body.get("id") in self.receipts:
-            uid = self.receipts[body["id"]]
-            result = body.get("result")
-            self.results[uid] = (
-                result
-                if isinstance(result, dict)
-                else {"complete": False, "error": str(body.get("error"))}
-            )
-        elif kind == "ASYNC-TIMEOUT":
-            for receipt in body.get("ids", []):
-                if receipt in self.receipts:
-                    self.results[self.receipts[receipt]] = {
-                        "complete": False,
-                        "error": "server stopped reporting progress",
-                    }
+def receipts_from(reply: Reply, uavs: list[str]) -> dict[str, dict[str, object]]:
+    """Each UAV's run receipt, or a failed one carrying the server's error."""
+    results: dict[str, dict[str, object]] = {}
+    for uav in uavs:
+        result = reply.results.get(uav)
+        if isinstance(result, dict):
+            results[uav] = result
+        else:
+            error = reply.errors.get(uav, f"unexpected result {result!r}")
+            results[uav] = {"complete": False, "error": error}
+    return results
 
 
 async def collect_through_server(args: argparse.Namespace) -> dict[str, dict]:
@@ -215,14 +145,22 @@ async def collect_through_server(args: argparse.Namespace) -> dict[str, dict]:
         "min_battery_voltage": args.min_battery_voltage,
         "status_interval": args.status_interval,
     }
-    async with await trio.open_tcp_stream(args.host, args.port) as stream:
-        session = ServerSession(stream, list(dict.fromkeys(args.uav)))
+    uavs = list(dict.fromkeys(args.uav))
+    body = {"type": "OBJ-CMD", "ids": uavs, "command": _COMMAND, "kwds": kwds}
+    async with FlockwaveClient.open(args.host, args.port) as client:
         try:
-            await session.run(kwds)
+            reply = await client.request(
+                body, on_status=lambda _uav, status: _emit_status(status)
+            )
         except KeyboardInterrupt:
-            await session.cancel()
+            await client.cancel()
             raise
-    return session.results
+    return receipts_from(reply, uavs)
+
+
+def _emit_status(status: object) -> None:
+    if isinstance(status, dict):
+        emit("status", **cast(dict[str, object], status))
 
 
 async def run(args: argparse.Namespace) -> int:
