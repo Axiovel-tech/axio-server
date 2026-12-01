@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Any, Optional
 import trio
 from rtlslink import role_from_params
 
+from ..mavlink.fc_params.core import NAV_TUNING
 from .anchor_lock import anchor_views
 from .cell_settings import cell_rule
 from .extension import _cell_id_from_params, _decoded_device_params
@@ -73,34 +74,10 @@ STATS_FRESH_S = 10.0
 
 #: cross-drone consistency set of the in-depth pass. Values are compared
 #: with a small relative tolerance; every difference is a WARNING, never
-#: an error — deliberate per-drone tuning exists.
-IN_DEPTH_PARAMS = (
-    "AHRS_EKF_TYPE",
-    "EK3_SRC1_POSXY",
-    "EK3_SRC1_POSZ",
-    "EK3_SRC1_VELXY",
-    "EK3_SRC1_VELZ",
-    "VISO_TYPE",
-    "VISO_DELAY_MS",
-    "VISO_POS_M_NSE",
-    "VISO_YAW_M_NSE",
-    "WPNAV_SPEED",
-    "WPNAV_ACCEL",
-    "WPNAV_SPEED_UP",
-    "WPNAV_SPEED_DN",
-    "LOIT_SPEED",
-    "LOIT_ACC_MAX",
-    "LOIT_BRK_ACCEL",
-    "PSC_POSXY_P",
-    "PSC_VELXY_P",
-    "PSC_VELXY_I",
-    "PSC_VELXY_D",
-    "ATC_ANG_RLL_P",
-    "ATC_ANG_PIT_P",
-    "ATC_ANG_YAW_P",
-    "INS_GYRO_FILTER",
-    "INS_ACCEL_FILTER",
-)
+#: an error — deliberate per-drone tuning exists. The same list is the
+#: ``nav-tuning`` profile of ``axio-fc-params``, which copies a good drone's
+#: values onto the others.
+IN_DEPTH_PARAMS = NAV_TUNING
 
 #: relative tolerance for float parameter comparisons across drones
 PARAM_RELATIVE_TOLERANCE = 1e-6

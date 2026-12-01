@@ -23,6 +23,7 @@ it. `main` tracks upstream and takes no Axiovel commit.
 | Show music, from the `.skyc` or `.gdm` Control loaded, played on the show clock | `ext/show_audio/` | its README; `show-timing.md` |
 | SMPTE timecode clock `mtc` (LTC audio or UDP) | `ext/timecode/` | `show-timing.md` |
 | Flight-controller log collection, `axio-fc-logs` | `ext/mavlink/log_collection/` | its README |
+| Flight-controller parameters across drones, `axio-fc-params` (read, compare, apply) | `ext/mavlink/fc_params/` | its README |
 | ArduPilot firmware update staged on the SD card over MAVFTP (`X-AP-OTA`) | `ext/mavlink/firmware/` | the code |
 | Live fleet networking | `etc/conf/axio-rtls-indoor.jsonc` | `.claude/skills/live-fleet-setup/` |
 
