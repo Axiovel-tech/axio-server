@@ -15,7 +15,7 @@ from flockwave.server.model.commands import Progress
 from ..types import MAVLinkExtensionAPI, spec
 from .collect import CollectRequest
 from .runner import collect_with_status
-from .transport import MAVLinkMessage
+from .transport import SUBSCRIBER_CAPACITY, MAVLinkMessage
 
 if TYPE_CHECKING:
     from ..driver import MAVLinkUAV
@@ -49,7 +49,9 @@ class ServerTransport:
     def subscribe(
         self, message_type: str
     ) -> AbstractContextManager[ReceiveChannel[MAVLinkMessage]]:
-        return self._network.subscribe(message_type, self._uav.system_id)
+        return self._network.subscribe(
+            message_type, self._uav.system_id, SUBSCRIBER_CAPACITY
+        )
 
 
 def vehicle_directory(dest: str, uav_id: str) -> Path:
@@ -72,6 +74,8 @@ async def collect_progress(
     log_dir: str = "/APM/LOGS",
     min_battery_voltage: float | None = None,
     status_interval: float = 5,
+    method: str = "log_data",
+    list_only: bool = False,
 ) -> AsyncIterator[Progress | dict[str, object]]:
     """Progress carries the status snapshot; the result is the run receipt."""
     request = CollectRequest(
@@ -80,6 +84,8 @@ async def collect_progress(
         latest=latest,
         files=tuple(files or ()),
         min_battery_voltage=min_battery_voltage,
+        method=method,
+        list_only=bool(list_only),
     )
     interval = min(max(float(status_interval), 1.0), 10.0)
     async with collect_with_status(

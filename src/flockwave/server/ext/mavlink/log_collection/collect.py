@@ -10,6 +10,7 @@ import re
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 import trio
@@ -19,12 +20,16 @@ from flockwave.server.errors import FlockwaveError
 from .download import VerificationError, fetch_file, write_json
 from .fc import ARMED, heartbeat, read_parameter, write_parameter
 from .ftp_client import FTPClient, FTPError, ListingEntry
+from .log_data import LogDataClient, LogDataSource, LogEntry, list_entry
 from .status import Status, now_utc, provenance
 from .transport import FCTransport
 
 __all__ = ("CollectRequest", "Refused", "collect", "exclusive")
 
 LOG_NAME = re.compile(r"^\d{8}\.BIN$", re.IGNORECASE)
+
+METHODS = ("log_data", "mavftp")
+"""How the bytes travel; MAVFTP always lists the logs and checks the CRC32."""
 
 _UNKNOWN_VOLTAGE = 0xFFFF
 _RESTORE_TIMEOUT = 20
@@ -54,8 +59,13 @@ class CollectRequest:
     latest: int = 1
     files: tuple[str, ...] = ()
     min_battery_voltage: float | None = None
+    method: str = "log_data"
+    list_only: bool = False
+    """Report the selection without closing the log or downloading."""
 
     def __post_init__(self) -> None:
+        if self.method not in METHODS:
+            raise ValueError(f"method must be one of {', '.join(METHODS)}")
         if not 1 <= self.latest <= 100:
             raise ValueError("latest must be between 1 and 100")
         if not all(LOG_NAME.match(name) for name in self.files):
@@ -221,22 +231,80 @@ def newest_first(entries: list[ListingEntry], newest: int | None) -> list[Listin
     return sorted(entries, key=key, reverse=True)
 
 
-async def select_logs(ftp: FTPClient, request: CollectRequest) -> list[ListingEntry]:
+@dataclass
+class Selection:
+    files: list[ListingEntry]
+    numbers: list[int]
+    """Numbers of every log on the flight controller."""
+    newest: int | None
+
+
+async def select_logs(ftp: FTPClient, request: CollectRequest) -> Selection:
     logs = [
         entry
         for entry in await ftp.listdir(request.log_dir)
         if entry.is_file and LOG_NAME.match(entry.name)
     ]
+    if not logs:
+        raise Refused(f"no logs in {request.log_dir}")
+    newest = await newest_log_number(ftp, request.log_dir)
+    numbers = [int(entry.name[:8]) for entry in logs]
     if request.files:
         by_name = {entry.name.upper(): entry for entry in logs}
         missing = [name for name in request.files if name.upper() not in by_name]
         if missing:
             raise Refused(f"not on the flight controller: {', '.join(missing)}")
-        return [by_name[name.upper()] for name in request.files]
-    if not logs:
-        raise Refused(f"no logs in {request.log_dir}")
-    newest = await newest_log_number(ftp, request.log_dir)
-    return newest_first(logs, newest)[: request.latest]
+        files = [by_name[name.upper()] for name in request.files]
+    else:
+        files = newest_first(logs, newest)[: request.latest]
+    return Selection(files, numbers, newest)
+
+
+async def log_entries(
+    transport: FCTransport, client: LogDataClient, selection: Selection
+) -> dict[str, LogEntry | str]:
+    """ArduPilot's LOG_ENTRY of each selected file, or why it has none.
+
+    An entry counts only when its size equals the file's MAVFTP size; the
+    whole-file CRC32 still guards against any other mismatch.
+    """
+    if selection.newest is None:
+        return {e.name: "no LASTLOG.TXT to number the logs" for e in selection.files}
+    await client.end()
+    max_files = 0x10000
+    if any(number > selection.newest for number in selection.numbers):
+        try:
+            max_files = int((await read_parameter(transport, "LOG_MAX_FILES"))[0])
+        except trio.TooSlowError as error:
+            return {file.name: str(error) for file in selection.files}
+    result: dict[str, LogEntry | str] = {}
+    for file in selection.files:
+        number = int(file.name[:8])
+        log_id = list_entry(number, selection.numbers, selection.newest, max_files)
+        try:
+            entry = await client.entry(log_id)
+        except trio.TooSlowError as error:
+            result[file.name] = str(error)
+            continue
+        result[file.name] = (
+            entry
+            if entry.size == file.size
+            else f"LOG_ENTRY {log_id} has {entry.size} bytes, not {file.size}"
+        )
+    return result
+
+
+def _selected(file: ListingEntry, entry: LogEntry | str | None) -> dict[str, object]:
+    item: dict[str, object] = {"file": file.name, "bytes": file.size}
+    if isinstance(entry, LogEntry):
+        item["log_id"] = entry.id
+        if entry.time_utc:
+            item["time_utc"] = datetime.fromtimestamp(
+                entry.time_utc, timezone.utc
+            ).isoformat(timespec="seconds")
+    elif entry is not None:
+        item["log_data_unavailable"] = entry
+    return item
 
 
 async def _watch_armed(
@@ -272,12 +340,12 @@ async def transfer(
     transport: FCTransport,
     ftp: FTPClient,
     request: CollectRequest,
-    selected: list[ListingEntry],
+    selected: list[tuple[ListingEntry, LogDataSource | None]],
     status: Status,
     results: list[dict[str, object]],
 ) -> str | None:
     """Fetches the selected files in order; returns why it stopped early."""
-    for entry in selected:
+    for entry, source in selected:
         try:
             await check_show_start(transport)
             receipt = await fetch_file(
@@ -285,6 +353,7 @@ async def transfer(
                 f"{request.log_dir.rstrip('/')}/{entry.name}",
                 request.directory / entry.name,
                 status,
+                source,
             )
         except (Refused, *_FAILURES) as error:
             results.append(
@@ -329,8 +398,12 @@ class RunRecord:
     files: list[dict[str, object]] = field(default_factory=list)
     error: str | None = None
 
+    listed_only: bool = False
+
     @property
     def complete(self) -> bool:
+        if self.listed_only:
+            return bool(self.error is None and self.selected)
         return bool(
             self.error is None
             and self.selected
@@ -359,18 +432,35 @@ async def _run(
     switch: LoggingSwitch,
 ) -> None:
     record.guards = await check_guards(transport, request)
-    status.phase = "closing"
-    record.log_disarmed = await switch.disable()
-    with transport.subscribe("FILE_TRANSFER_PROTOCOL") as replies:
-        ftp = FTPClient(transport, replies)
-        await wait_until_closed(ftp, request.log_dir)
+    with ExitStack() as stack:
+        ftp_replies, entries, data = (
+            stack.enter_context(transport.subscribe(kind))
+            for kind in ("FILE_TRANSFER_PROTOCOL", "LOG_ENTRY", "LOG_DATA")
+        )
+        ftp = FTPClient(transport, ftp_replies)
+        client = LogDataClient(transport, entries, data)
+        if not request.list_only:
+            status.phase = "closing"
+            record.log_disarmed = await switch.disable()
+            await wait_until_closed(ftp, request.log_dir)
         status.phase = "listing"
-        selected = await select_logs(ftp, request)
-        record.selected = [{"file": e.name, "bytes": e.size} for e in selected]
-        status.files_total = len(selected)
-        status.bytes_total = sum(entry.size for entry in selected)
+        selection = await select_logs(ftp, request)
+        found: dict[str, LogEntry | str] = {}
+        if request.method == "log_data" or request.list_only:
+            found = await log_entries(transport, client, selection)
+        record.selected = [_selected(e, found.get(e.name)) for e in selection.files]
+        status.files_total = len(selection.files)
+        status.bytes_total = sum(entry.size for entry in selection.files)
+        if request.list_only:
+            record.listed_only = True
+            return
+        sources = []
+        for file in selection.files:
+            entry = found.get(file.name)
+            use = request.method == "log_data" and isinstance(entry, LogEntry)
+            sources.append((file, LogDataSource(client, entry) if use else None))
         record.error = await transfer(
-            transport, ftp, request, selected, status, record.files
+            transport, ftp, request, sources, status, record.files
         )
 
 

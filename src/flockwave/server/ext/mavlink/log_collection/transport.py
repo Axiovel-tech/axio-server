@@ -12,15 +12,15 @@ from typing import Any, Protocol
 import trio
 from trio.abc import ReceiveChannel
 
-__all__ = ("DirectTransport", "FCTransport", "MAVLinkMessage")
+__all__ = ("SUBSCRIBER_CAPACITY", "DirectTransport", "FCTransport", "MAVLinkMessage")
 
 MAVLinkMessage = Any
 """A decoded pymavlink message."""
 
 AUTOPILOT_COMPONENT = 1
 
-_SUBSCRIBER_CAPACITY = 2048
-"""Queued messages per subscriber; more than four full FTP bursts."""
+SUBSCRIBER_CAPACITY = 4096
+"""Queued messages per subscriber: two full FTP bursts, or 360 kB of LOG_DATA."""
 
 
 class FCTransport(Protocol):
@@ -128,9 +128,7 @@ class DirectTransport:
 
     @contextmanager
     def subscribe(self, message_type: str) -> Iterator[ReceiveChannel[MAVLinkMessage]]:
-        sender, receiver = trio.open_memory_channel[MAVLinkMessage](
-            _SUBSCRIBER_CAPACITY
-        )
+        sender, receiver = trio.open_memory_channel[MAVLinkMessage](SUBSCRIBER_CAPACITY)
         subscribers = self._subscribers[message_type]
         subscribers.append(sender)
         try:

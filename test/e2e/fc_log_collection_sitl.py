@@ -8,9 +8,14 @@ with the stack environment exported (``ARDUPILOT_SITL``, ``SITL_DEFAULTS``):
 
 Each vehicle reaches the server over UDP (SERIAL0), offers a direct link on
 SERIAL1 (tcp:5762 + 10 * instance) and a side channel on SERIAL2 for the
-checks. Scenarios: parallel collection through the server, direct
-collection, cancel and resume, crash and resume, a corrupted partial, an
-armed refusal and arming mid-transfer. Results go to ``<work>/results.json``.
+checks. Scenarios: parallel collection through the server (bytes over
+LOG_DATA), a listing, direct collection, a forced MAVFTP transfer, cancel and
+resume, crash and resume, a corrupted partial, an armed refusal and arming
+mid-transfer. Results go to ``<work>/results.json``.
+
+SITL paces MAVFTP and LOG_DATA unlike a flight controller on a UART, so its
+rates say nothing about hardware; only their ratio to an earlier SITL run is
+informative.
 """
 
 from __future__ import annotations
@@ -192,6 +197,14 @@ def receipt(path: str) -> dict:
     return json.loads(Path(path).read_text())
 
 
+def file_receipts(run: dict) -> list[dict]:
+    return [
+        item
+        for vehicle in summary(run)["vehicles"].values()
+        for item in receipt(vehicle["receipt_path"])["files"]
+    ]
+
+
 def matches_source(directory: Path, sitl: Path) -> list[str]:
     """Verified copies equal the vehicle's own log bytes (a prefix for the log
     that kept growing after LOG_DISARMED was restored)."""
@@ -263,12 +276,16 @@ def scenarios(work: Path, sitl: dict[str, Path], side: dict[str, Side]) -> dict:
     )
     vehicles = summary(run)["vehicles"]
     problems = [p for uav in VEHICLES for p in matches_source(dest / uav, sitl[uav])]
+    files = file_receipts(run)
     record(
         "server_parallel_multi_file",
         run["code"] == 0
         and not problems
-        and all(len(v["files"]) == 3 for v in vehicles.values()),
+        and all(len(v["files"]) == 3 for v in vehicles.values())
+        and all(item["method"] == "log_data" for item in files),
         files={uav: v["files"] for uav, v in vehicles.items()},
+        selected={uav: v["selected"] for uav, v in vehicles.items()},
+        file_rates_Bps=[(item["bytes"], item["rate_Bps"]) for item in files],
         problems=problems,
         log_disarmed={uav: side[uav].param("LOG_DISARMED") for uav in VEHICLES},
         rates_Bps=[
@@ -276,6 +293,32 @@ def scenarios(work: Path, sitl: dict[str, Path], side: dict[str, Side]) -> dict:
             for e in run["events"]
             if e["event"] == "status" and e["rate_Bps"]
         ][-4:],
+    )
+
+    dest = work / "server-list"
+    dest.mkdir()
+    listed = cli(
+        [
+            "collect",
+            "--uav",
+            "04",
+            "--dest",
+            str(dest),
+            "--latest",
+            "3",
+            "--list",
+            *server,
+        ]
+    )
+    selected = summary(listed)["vehicles"]["04"]["selected"] or []
+    record(
+        "server_list_only",
+        listed["code"] == 0
+        and len(selected) == 3
+        and all("log_id" in item and "time_utc" in item for item in selected)
+        and side["04"].param("LOG_DISARMED") == 1
+        and not list((dest / "04").glob("*.BIN*")),
+        selected=selected,
     )
 
     direct = [
@@ -294,6 +337,30 @@ def scenarios(work: Path, sitl: dict[str, Path], side: dict[str, Side]) -> dict:
         run["code"] == 0 and not problems,
         summary=summary(run),
         problems=problems,
+    )
+
+    largest = largest_closed_log(work / "server-parallel" / "03")
+    dest = work / "direct-mavftp"
+    run = cli(
+        [
+            "collect",
+            *direct,
+            "--dest",
+            str(dest),
+            "--file",
+            largest,
+            "--method",
+            "mavftp",
+        ]
+    )
+    files = file_receipts(run) if run["code"] == 0 else []
+    record(
+        "direct_mavftp_method",
+        run["code"] == 0
+        and [item["method"] for item in files] == ["mavftp"]
+        and not matches_source(dest / "sysid-3", sitl["03"]),
+        file_rates_Bps=[(item["bytes"], item["rate_Bps"]) for item in files],
+        summary=summary(run),
     )
 
     largest = largest_closed_log(work / "server-parallel" / "04")
@@ -404,7 +471,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--flights", type=int, default=3)
-    parser.add_argument("--armed-seconds", type=float, default=6)
+    parser.add_argument(
+        "--armed-seconds",
+        type=float,
+        default=30,
+        help="long enough that a LOG_DATA transfer outlasts a status interval",
+    )
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=False)
