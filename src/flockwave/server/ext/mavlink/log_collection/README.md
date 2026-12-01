@@ -2,8 +2,8 @@
 
 Downloads ArduPilot dataflash logs and keeps only files whose bytes are
 proven complete: MAVFTP lists them and checks each file's CRC32; the bytes
-travel as LOG_DATA messages (`--method log_data`, the default) or MAVFTP
-bursts (`--method mavftp`).
+travel as MAVFTP bursts (`--method mavftp`, the default) or LOG_DATA
+messages (`--method log_data`).
 
 ```bash
 # Through the running server: it keeps its MAVLink link and writes on its host
@@ -50,8 +50,9 @@ changes nothing.
 
 - LOG_DATA is paced by ArduPilot's main loop, MAVFTP bursts by a delay of
   3000 x packet size / baud rate per packet, meant to use 1/3 of the UART.
-  On D16's 2 Mbaud link (2026-11-30) the tag bridge carried 92 kB/s with
-  LOG_DATA (about 76 kB/s of log bytes) and 58 kB/s with MAVFTP bursts.
+  Measured on D16 over the 2 Mbaud tag link (2026-12-01, disarmed, 6.5 MB
+  logs, two runs each, identical files): MAVFTP 58.5 kB/s of log bytes,
+  LOG_DATA 45-49 kB/s; the collector before this fix managed 13 kB/s.
 - ArduPilot numbers LOG_DATA logs by list position, oldest = 1
   (`log_num_from_list_entry`), not by file name. The id is derived from the
   MAVFTP listing and LASTLOG.TXT and used only when its LOG_ENTRY size equals

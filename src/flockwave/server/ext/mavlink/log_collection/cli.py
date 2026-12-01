@@ -99,9 +99,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--method",
         choices=METHODS,
-        default="log_data",
-        help="bulk transfer: LOG_DATA messages (default, faster) or MAVFTP "
-        "bursts; MAVFTP lists and checks the CRC32 either way",
+        default="mavftp",
+        help="bulk transfer: MAVFTP bursts (default, faster on the 2 Mbaud "
+        "tag link) or LOG_DATA messages; MAVFTP lists and checks the CRC32 "
+        "either way",
     )
     p.add_argument("--status-interval", type=float, default=5.0)
     p.add_argument("--host", default="127.0.0.1")

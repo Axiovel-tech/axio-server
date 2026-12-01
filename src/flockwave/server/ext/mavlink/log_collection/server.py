@@ -74,7 +74,7 @@ async def collect_progress(
     log_dir: str = "/APM/LOGS",
     min_battery_voltage: float | None = None,
     status_interval: float = 5,
-    method: str = "log_data",
+    method: str = "mavftp",
     list_only: bool = False,
 ) -> AsyncIterator[Progress | dict[str, object]]:
     """Progress carries the status snapshot; the result is the run receipt."""

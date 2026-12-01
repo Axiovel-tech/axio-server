@@ -271,6 +271,8 @@ def scenarios(work: Path, sitl: dict[str, Path], side: dict[str, Side]) -> dict:
             str(dest),
             "--latest",
             "3",
+            "--method",
+            "log_data",
             *server,
         ]
     )

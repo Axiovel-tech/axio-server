@@ -673,7 +673,7 @@ async def test_log_data_moves_the_bytes_and_mavftp_verifies(
 ):
     fc.files["00000009.BIN"] = log_bytes(9, BIG)
     fc.lastlog = 9
-    receipt = await run(fc, tmp_path, latest=2)
+    receipt = await run(fc, tmp_path, latest=2, method="log_data")
     assert receipt["complete"], receipt
     assert [f["file"] for f in receipt["selected"]] == ["00000009.BIN", "00000003.BIN"]
     assert receipt["selected"][0]["log_id"] == 9
@@ -691,7 +691,7 @@ async def test_log_data_moves_the_bytes_and_mavftp_verifies(
 
 async def test_lost_log_data_is_requested_again(fc, tmp_path, autojump_clock):
     fc.dropped_log_data = {0, 900, 9_000, 32_940}
-    receipt = await run(fc, tmp_path)
+    receipt = await run(fc, tmp_path, method="log_data")
     assert receipt["complete"], receipt
     assert not fc.dropped_log_data
     assert (tmp_path / "03" / "00000003.BIN").read_bytes() == fc.files["00000003.BIN"]
@@ -701,7 +701,7 @@ async def test_without_a_matching_log_entry_mavftp_moves_the_bytes(
     fc, tmp_path, autojump_clock
 ):
     fc.log_transfer_enabled = False
-    receipt = await run(fc, tmp_path)
+    receipt = await run(fc, tmp_path, method="log_data")
     assert receipt["complete"], receipt
     assert "no LOG_ENTRY" in receipt["selected"][0]["log_data_unavailable"]
     assert receipt["files"][0]["method"] == "mavftp"
@@ -711,7 +711,7 @@ async def test_a_log_entry_of_another_size_is_not_read_by_id(
     fc, tmp_path, autojump_clock
 ):
     fc._log_name = lambda log_id: "00000001.BIN"
-    receipt = await run(fc, tmp_path)
+    receipt = await run(fc, tmp_path, method="log_data")
     assert receipt["complete"], receipt
     assert "not 33000" in receipt["selected"][0]["log_data_unavailable"]
     assert receipt["files"][0]["method"] == "mavftp"

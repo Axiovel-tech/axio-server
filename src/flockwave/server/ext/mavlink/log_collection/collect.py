@@ -59,7 +59,7 @@ class CollectRequest:
     latest: int = 1
     files: tuple[str, ...] = ()
     min_battery_voltage: float | None = None
-    method: str = "log_data"
+    method: str = "mavftp"
     list_only: bool = False
     """Report the selection without closing the log or downloading."""
 
