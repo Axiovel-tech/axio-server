@@ -23,6 +23,7 @@ from flockwave.server.errors import FlockwaveError
 from .anchor_lock import anchor_views
 from .anchor_sleep import lacks_param
 from .cell_settings import write_refusal
+from .initiators import InitiatorPlan
 from .survey_fit import DirectedRange, SurveyFit
 from .survey_group import Anchor, armed_refusal
 from .survey_view import newest_survey_id, stored_location
@@ -164,6 +165,8 @@ class Plan:
     values: dict[int, str]
     #: what each of them held when the plan was made
     before: dict[int, str]
+    #: the writes of the initiators; None when the commit makes none
+    initiators: Optional[InitiatorPlan] = None
 
 
 def _not_read(ext: "RtlsExtension", unread: Sequence[int]) -> Optional[str]:

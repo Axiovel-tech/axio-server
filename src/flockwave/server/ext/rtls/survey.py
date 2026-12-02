@@ -23,13 +23,18 @@ from __future__ import annotations
 import copy
 import random
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Optional
 
 import trio
 from rtlslink.survey import ROLE_RESPONDER, SurveyAnchor, hold_for, time_limit
 
 from .cell_settings import write_refusal
+from .initiators import (
+    apply_initiators,
+    plan_initiators,
+    supports_initiator2,
+)
 from .survey_commit import (
     CONFIRM_TIMEOUT,
     CommitRefused,
@@ -50,6 +55,7 @@ from .survey_fit import (
     frame_refusal,
 )
 from .survey_group import Anchor, armed_refusal, block_ms, select_group, step_order
+from .survey_initiators import Choice, Member, Power, choose, inlier_shares
 from .survey_notify import Pulse, StatePusher
 from .survey_request import (
     Placement,
@@ -108,6 +114,8 @@ class _Run:
     measurements: dict[tuple[int, int], DirectedRange] = field(default_factory=dict)
     step: int = 1
     fit: Optional[SurveyFit] = None
+    #: the initiators recommended for the fit and as the operator chose them
+    choice: Optional[Choice] = None
     #: the ``commit`` member of the state
     commit: Optional[dict[str, Any]] = None
     #: what the commit of this fit wrote, while an anchor has yet to take it
@@ -195,6 +203,7 @@ class Survey:
             "commit": None,
             "frame": None,
             "placement": None,
+            "initiators": None,
         }
         run = self._run
         if run is None:
@@ -211,6 +220,8 @@ class Survey:
             state["initiator"] = run.order[run.step - 1].system_id
         if run.fit is not None:
             state |= run.fit.json
+        if run.choice is not None:
+            state["initiators"] = run.choice.json
         return state
 
     def _notification(self) -> dict[str, Any]:
@@ -347,9 +358,32 @@ class Survey:
         except SurveyFitError as ex:
             return "refused", str(ex)
         run.frame, run.placement, run.fit = frame, placement, fit
+        run.choice = self._choice(run, fit)
         run.commit = run.plan = self.reason = None
         self._notify()
         return "fitted", None
+
+    async def initiators(self, body: dict[str, Any]) -> _Answer:
+        """Chooses B, the second initiator (``b``: a system ID of the group,
+        or null for none); A is the group's A0."""
+        run = self._run
+        if "revision" in body and not self._is_current(body["revision"]):
+            return "refused", STALE
+        if self.running:
+            return "refused", "A survey is running"
+        if run is None or self.state != "ready" or run.choice is None:
+            return "refused", "There is no fit to choose initiators for"
+        b, choice = body.get("b"), run.choice
+        if b is not None and (type(b) is not int or b not in run.ids):
+            raise ValueError(f"Not an anchor of the survey: {b!r}")
+        if b is not None and b == choice.a:
+            return "refused", "B must be another anchor than A"
+        if b is not None and not choice.supported:
+            return "refused", "The anchors' firmware has one initiator"
+        run.choice = choice.with_b(b)
+        run.commit = run.plan = self.reason = None
+        self._notify()
+        return "selected", None
 
     async def commit(self, body: dict[str, Any]) -> _Answer:
         run = self._run
@@ -375,6 +409,10 @@ class Survey:
                 plan = await plan_commit(
                     self._ext, run.anchors, fit, run.measurements, run.plan
                 )
+                if run.plan is None:
+                    plan, reason = self._with_initiators(run, plan)
+                    if reason is not None:
+                        raise CommitRefused(reason)
                 # the reads took time: what allowed the commit may be gone
                 reason = self._commit_refusal(run, fit)
             except CommitRefused as ex:
@@ -390,6 +428,37 @@ class Survey:
         if reason is not None:
             return "refused", reason
         return ("committed", None) if committed else ("incomplete", INCOMPLETE)
+
+    def _with_initiators(self, run: _Run, plan: Plan) -> tuple[Plan, Optional[str]]:
+        """A new plan with the writes of the chosen initiators, kept with it
+        so that a retry writes the same."""
+        b = None if run.choice is None else run.choice.b
+        initiators, reason = plan_initiators(
+            self._ext, run.anchors, b, run.measurements
+        )
+        return replace(plan, initiators=initiators), reason
+
+    def _choice(self, run: _Run, fit: SurveyFit) -> Choice:
+        """The initiators recommended for a fit, with each anchor's power as
+        it reports it now."""
+        ext = self._ext
+        members = [
+            Member(
+                anchor.system_id,
+                anchor.mac,
+                fit.anchors[anchor.system_id].position,
+                Power.from_stats(ext._fresh_stats(anchor.system_id) or {}),
+            )
+            for anchor in run.anchors
+        ]
+        a0 = next((a.system_id for a in run.anchors if not a.boot_responder), None)
+        return choose(
+            members,
+            inlier_shares(run.measurements, run.rounds),
+            run.rounds,
+            time_reference=a0,
+            supported=a0 is not None and supports_initiator2(ext, a0),
+        )
 
     def _commit_refusal(self, run: _Run, fit: SurveyFit) -> Optional[str]:
         return commit_refusal(
@@ -411,9 +480,20 @@ class Survey:
         running: list[int] = []
         commit = run.commit = {"surveyId": survey_id, "results": {}, "running": running}
         self._notify()
-        results = commit["results"] = await write_locations(
-            ext, run.anchors, plan.values
-        )
+        results: dict[str, dict[str, Any]] = {}
+        behind: set[int] = set()
+        if plan.initiators is not None:
+            results, behind = await apply_initiators(ext, run.anchors, plan.initiators)
+            commit["results"] = dict(results)
+            self._notify()
+        writing = [anchor for anchor in run.anchors if anchor.system_id not in behind]
+        results |= await write_locations(ext, writing, plan.values)
+        for anchor in run.anchors:
+            results.setdefault(
+                str(anchor.system_id),
+                {"written": "failed", "detail": "Not every tag took the new block"},
+            )
+        commit["results"] = results
         self._notify()
         written = {
             anchor.system_id
@@ -449,6 +529,7 @@ class Survey:
                 await read_stored(self._ext, run.ids, fresh=False)
                 try:
                     run.fit = self._fitted(run, run.frame, run.placement)
+                    run.choice = self._choice(run, run.fit)
                 except SurveyFitError as ex:
                     failure = str(ex)
         except Exception as ex:
@@ -548,7 +629,7 @@ class Survey:
         )
 
 
-_ACTIONS = ("status", "start", "cancel", "fit", "commit")
+_ACTIONS = ("status", "start", "cancel", "fit", "initiators", "commit")
 
 
 async def handle_survey_request(

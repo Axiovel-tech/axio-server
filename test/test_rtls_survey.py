@@ -47,6 +47,7 @@ IDLE = {
     "commit": None,
     "frame": None,
     "placement": None,
+    "initiators": None,
 }
 #: 100 rounds of a 20 ms block: the wait for a step's reports, in seconds
 STEP_LIMIT = 7.5

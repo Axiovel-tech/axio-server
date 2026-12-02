@@ -27,6 +27,8 @@ from rtlslink.cell_settings import RATE_PRESETS, TX_GAIN_PARAM, rate_hz, tx_gain
 
 from flockwave.server.ext.show.extension import authorizes_flight
 
+from .initiators import cell_initiator2, per_round, rounds_of
+
 if TYPE_CHECKING:
     from .extension import RtlsExtension
 
@@ -35,6 +37,7 @@ __all__ = (
     "cell_view",
     "cell_warnings",
     "handle_cell_request",
+    "tag_ids",
     "write_refusal",
 )
 
@@ -110,20 +113,30 @@ def _state(member: _Member, reference: Optional[_Member]) -> _State:
     return "ok", None
 
 
+def tag_ids(ext: "RtlsExtension") -> list[int]:
+    """The online devices an apply writes as tags."""
+    return [m.system_id for m in _members(ext) if not m.anchor]
+
+
 def cell_view(ext: "RtlsExtension") -> tuple[dict[str, Any], dict[int, _State]]:
     """The ``cellSettings`` summary (A0's rate and block from its parameters,
-    the TX level it runs, its system id, the system ids not ``ok``) and every
-    online device's state by system id, from one snapshot."""
+    the TX level it runs, its system id and the second initiator's, the
+    system ids not ``ok``) and every online device's state by system id,
+    from one snapshot."""
+    from .anchor_lock import anchor_views
+
     members = _members(ext)
     reference = _reference(members)
     states = {m.system_id: _state(m, reference) for m in members}
     params = reference.params if reference is not None else {}
     block = params.get(_BLOCK_PARAM)
+    second = cell_initiator2(ext, anchor_views(ext)) if reference else None
     summary = {
-        "rateHz": rate_hz(params),
+        "rateHz": rate_hz(per_round(params)),
         "blockMs": None if block is None else int(block),
         "txGain": reference.running_tx if reference is not None else None,
         "reference": reference.system_id if reference is not None else None,
+        "secondInitiator": None if second is None else second["systemId"],
         **{
             key: [sid for sid, (state, _) in states.items() if state == key]
             for key in ("differ", "unknown")
@@ -296,8 +309,10 @@ async def _apply(
         return "refused", reason, {}
     reference = _reference(members)
     assert reference is not None and reference.running_tx is not None
-    # what the request leaves out is A0's
-    block = named.get(_BLOCK_PARAM, reference.params.get(_BLOCK_PARAM))
+    # what the request leaves out is A0's; a preset names one round's block
+    block = reference.params.get(_BLOCK_PARAM)
+    if _BLOCK_PARAM in named:
+        block = named[_BLOCK_PARAM] * rounds_of(reference.params)
     if block is None:
         return "refused", "A0's settings not read yet", {}
     tx = named.get(TX_GAIN_PARAM, reference.running_tx)

@@ -75,6 +75,7 @@ async def test_a_converged_cell_reads_ok(dialect):
         "blockMs": 20,
         "txGain": 47,
         "reference": 201,
+        "secondInitiator": None,
         "differ": [],
         "unknown": [],
     }

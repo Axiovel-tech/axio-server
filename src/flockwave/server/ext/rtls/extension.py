@@ -2794,6 +2794,8 @@ STATS_BODY_FIELDS: tuple[tuple[str, str, Callable[[float], Any]], ...] = (
     # warning compares it with a bound, and a rounded 0.08004 would not warn
     # where the anchor's own ring does.
     ("rdev", "rangeDeviationM", float),
+    # the same against the cell's second initiator (UWB_REF2_MM)
+    ("rdev2", "rangeDeviation2M", float),
     *(
         (name, key, int if digits is None else _rounded(digits))
         for name, key, digits in TAG_SURVEY_STATS

@@ -1,0 +1,262 @@
+"""The initiators on a surveyed cell: the recommendation in the survey state,
+the operator's choice (X-RTLS-SURVEY ``initiators``), its apply at the
+commit, and the cell's pair in the lock preflight, the cell settings and the
+range check (rtls/survey.py, initiators.py, survey_view.py)."""
+
+import math
+import time
+
+import pytest
+from anchor_lock_support import _lock
+from cell_settings_support import _record_writes, _request
+from rtls_support import set_fake_param
+from rtlslink.dialect import load_dialect
+from rtlslink.protocol import PARAM_ACK_FAILED
+from survey_support import DUAL_PARAMS, TIERS, commit, measure, request, survey_cell
+
+from flockwave.server.message_hub import MessageHub
+from flockwave.server.model.builders import FlockwaveMessageBuilder
+
+TAG = 42
+A0, B = 201, 207
+
+
+@pytest.fixture(scope="module")
+def dialect():
+    return load_dialect()
+
+
+@pytest.fixture
+def hub():
+    return MessageHub()
+
+
+@pytest.fixture
+def builder():
+    return FlockwaveMessageBuilder()
+
+
+@pytest.fixture
+async def cell(dialect, nursery, autojump_clock):
+    return await survey_cell(dialect, nursery, TIERS, params=DUAL_PARAMS)
+
+
+def _range_mm(a, b):
+    return round(math.dist(TIERS[a], TIERS[b]) * 1000)
+
+
+def _store(cell, system_id, name, value, param_type="uint16"):
+    """The anchor stores ``value``, and the server has read it."""
+    set_fake_param(cell.devices[system_id], name, value, param_type)
+    raw, wire_type = cell.devices[system_id].params[name]
+    cached = cell.ext._protocol.devices[system_id]
+    cached.params[name], cached.param_types[name] = raw, wire_type
+
+
+async def test_a_fit_carries_the_recommended_initiators(cell, builder, hub):
+    state = await measure(cell, builder, hub)
+
+    assert state["initiators"] == {
+        "supported": True,
+        "a": A0,
+        "b": B,
+        "overridden": False,
+        "recommended": {"a": A0, "b": B, "weak": False, "role": "low"},
+        "warnings": [],
+    }
+
+
+async def test_the_commit_applies_b_tags_first_then_the_anchors(cell, builder, hub):
+    await measure(cell, builder, hub)
+    writes = _record_writes(cell.ext)
+
+    answer = await commit(cell, builder, hub)
+
+    assert answer["result"] == "committed", answer["reason"]
+    # one 20 ms round per initiator
+    assert writes[TAG] == [("UWB_BLOCK_MS", 40)]
+    for system_id in TIERS:
+        names = [(name, value) for name, value in writes[system_id]][:3]
+        reference = 0 if system_id == B else _range_mm(B, system_id)
+        assert names == [
+            ("UWB_BLOCK_MS", 40),
+            ("UWB_INIT2_MAC", 7),
+            ("UWB_REF2_MM", reference),
+        ]
+        assert writes[system_id][3][0] == "UWB_LOC"
+    assert answer["survey"]["initiators"]["b"] == B
+
+
+async def test_one_initiator_writes_no_block_on_a_cell_that_has_one(cell, builder, hub):
+    await measure(cell, builder, hub)
+    answer = await request(cell, builder, hub, "initiators", b=None)
+    assert (answer["result"], answer["survey"]["initiators"]["overridden"]) == (
+        "selected",
+        True,
+    )
+    codes = [w["code"] for w in answer["survey"]["initiators"]["warnings"]]
+    assert codes == ["single-initiator"]
+    writes = _record_writes(cell.ext)
+
+    answer = await commit(cell, builder, hub)
+
+    assert answer["result"] == "committed"
+    assert TAG not in writes
+    assert writes[A0][:2] == [("UWB_INIT2_MAC", 0), ("UWB_REF2_MM", 0)]
+
+
+async def test_going_back_to_one_initiator_clears_b_before_the_block(
+    cell, builder, hub
+):
+    for system_id in TIERS:
+        _store(cell, system_id, "UWB_INIT2_MAC", 7)
+        _store(cell, system_id, "UWB_BLOCK_MS", 40)
+    await measure(cell, builder, hub)
+    await request(cell, builder, hub, "initiators", b=None)
+    writes = _record_writes(cell.ext)
+
+    answer = await commit(cell, builder, hub)
+
+    assert answer["result"] == "committed"
+    assert writes[TAG] == [("UWB_BLOCK_MS", 20)]
+    assert writes[A0][:2] == [("UWB_INIT2_MAC", 0), ("UWB_BLOCK_MS", 20)]
+
+
+async def test_the_operator_may_choose_any_other_anchor_as_b(cell, builder, hub):
+    await measure(cell, builder, hub)
+    revision = cell.ext._survey.revision
+
+    answer = await request(cell, builder, hub, "initiators", b=205)
+
+    assert answer["result"] == "selected"
+    initiators = answer["survey"]["initiators"]
+    assert (initiators["a"], initiators["b"], initiators["overridden"]) == (
+        A0,
+        205,
+        True,
+    )
+    # 205 stands on 201's stand
+    assert [w["code"] for w in initiators["warnings"]] == ["initiators-close"]
+    assert answer["survey"]["revision"] > revision
+
+    refused = await request(cell, builder, hub, "initiators", b=A0)
+    assert (refused["result"], refused["reason"]) == (
+        "refused",
+        "B must be another anchor than A",
+    )
+    stale = await request(cell, builder, hub, "initiators", b=B, revision=revision)
+    assert (stale["result"], stale["reason"]) == ("refused", "stale")
+
+
+async def test_a_tag_that_refuses_the_block_stops_the_commit(cell, builder, hub):
+    await measure(cell, builder, hub)
+    cell.devices[TAG].set_result = PARAM_ACK_FAILED
+    writes = _record_writes(cell.ext)
+
+    answer = await commit(cell, builder, hub)
+
+    assert answer["result"] == "incomplete"
+    results = answer["survey"]["commit"]["results"]
+    assert results[str(TAG)]["written"] == "failed"
+    assert all(results[str(s)]["written"] == "failed" for s in TIERS)
+    assert set(writes) == {TAG}
+    assert answer["survey"]["state"] == "ready"
+
+
+async def test_an_anchor_that_refuses_b_keeps_its_position(cell, builder, hub):
+    await measure(cell, builder, hub)
+    refusing = cell.devices[203]
+    handle = refusing.handle
+
+    def refuse_init2(data):
+        if b"UWB_INIT2_MAC" in data:
+            refusing.set_result = PARAM_ACK_FAILED
+            try:
+                return handle(data)
+            finally:
+                refusing.set_result = 0
+        return handle(data)
+
+    refusing.handle = refuse_init2
+    writes = _record_writes(cell.ext)
+
+    answer = await commit(cell, builder, hub)
+
+    assert answer["result"] == "incomplete"
+    entry = answer["survey"]["commit"]["results"]["203"]
+    assert entry["written"] == "failed"
+    assert "refused UWB_INIT2_MAC=7" in entry["detail"]
+    assert "UWB_LOC" not in [name for name, _ in writes[203]]
+
+
+async def test_firmware_without_b_commits_the_positions_only(
+    dialect, nursery, autojump_clock, builder, hub
+):
+    cell = await survey_cell(dialect, nursery, TIERS)
+    state = await measure(cell, builder, hub)
+    initiators = state["initiators"]
+    assert (initiators["supported"], initiators["b"]) == (False, None)
+    assert initiators["recommended"]["b"] == B
+
+    refused = await request(cell, builder, hub, "initiators", b=B)
+    assert (refused["result"], refused["reason"]) == (
+        "refused",
+        "The anchors' firmware has one initiator",
+    )
+    writes = _record_writes(cell.ext)
+    answer = await commit(cell, builder, hub)
+
+    assert answer["result"] == "committed"
+    assert {name for entries in writes.values() for name, _ in entries} == {"UWB_LOC"}
+
+
+async def test_the_lock_names_the_initiators_power(cell, builder, hub):
+    await cell.report(ids=[A0], pwrin=1.0, soc=64.0)
+    body = await _lock(cell.ext, builder, hub)
+    entry = next(w for w in body["warnings"] if w["code"] == "time-ref-on-battery")
+    assert entry["device"] == A0
+    assert "runs on battery (64 %)" in entry["detail"]
+
+
+async def test_the_lock_warns_of_b_on_a_low_battery(cell, builder, hub):
+    _store(cell, A0, "UWB_INIT2_MAC", 7)
+    await cell.report(ids=[B], lowbat=1.0)
+    body = await _lock(cell.ext, builder, hub)
+    assert [
+        (w["code"], w["device"])
+        for w in body["warnings"]
+        if w["code"] == "initiator-battery"
+    ] == [("initiator-battery", B)]
+
+
+async def test_the_lock_warns_of_a_spare_round(cell, builder, hub):
+    _store(cell, A0, "UWB_BLOCK_MS", 30)
+    body = await _lock(cell.ext, builder, hub)
+    assert "spare-round" in [w["code"] for w in body["warnings"]]
+
+
+async def test_the_range_check_against_b_warns(cell, builder, hub):
+    await cell.report(ids=[203], rdev2=0.12)
+    body = await _lock(cell.ext, builder, hub)
+    entry = next(w for w in body["warnings"] if w["code"] == "range-deviation")
+    assert entry["detail"] == (
+        "RTLS anchor A2 is 12 cm farther from the second initiator than when surveyed"
+    )
+    survey = cell.ext._inf_body(time.monotonic())["survey"]
+    assert survey["rangeDeviation"] == [203]
+
+
+async def test_a_cell_with_b_reads_its_rate_per_round(cell, builder, hub):
+    for system_id in TIERS:
+        _store(cell, system_id, "UWB_INIT2_MAC", 7)
+        _store(cell, system_id, "UWB_BLOCK_MS", 40)
+    settings = cell.ext._inf_body(time.monotonic())["cellSettings"]
+    assert (settings["rateHz"], settings["blockMs"], settings["secondInitiator"]) == (
+        50,
+        40,
+        B,
+    )
+
+    writes = _record_writes(cell.ext)
+    await _request(cell.ext, builder, hub, rateHz=83)
+    assert writes[TAG] == [("UWB_BLOCK_MS", 24)]
