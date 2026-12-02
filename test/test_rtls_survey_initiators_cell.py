@@ -14,6 +14,7 @@ from rtlslink.dialect import load_dialect
 from rtlslink.protocol import PARAM_ACK_FAILED
 from survey_support import DUAL_PARAMS, TIERS, commit, measure, request, survey_cell
 
+from flockwave.server.ext.rtls.initiators import per_round
 from flockwave.server.message_hub import MessageHub
 from flockwave.server.model.builders import FlockwaveMessageBuilder
 
@@ -61,7 +62,7 @@ async def test_a_fit_carries_the_recommended_initiators(cell, builder, hub):
         "a": A0,
         "b": B,
         "overridden": False,
-        "recommended": {"a": A0, "b": B, "weak": False, "role": "low"},
+        "recommended": {"a": A0, "b": B, "weak": False, "role": "time-reference"},
         "warnings": [],
     }
 
@@ -100,12 +101,18 @@ async def test_a_new_b_clears_the_old_reference_first(cell, builder, hub):
     answer = await commit(cell, builder, hub)
 
     assert answer["result"] == "committed", answer["reason"]
-    assert writes[old_b][0] == ("UWB_INIT2_MAC", 7)
+    assert writes[old_b][:2] == [("UWB_BLOCK_MS", 40), ("UWB_INIT2_MAC", 7)]
     for system_id in set(TIERS) - {old_b}:
-        assert writes[system_id][:2] == [("UWB_REF2_MM", 0), ("UWB_INIT2_MAC", 7)]
+        assert writes[system_id][:3] == [
+            ("UWB_REF2_MM", 0),
+            ("UWB_BLOCK_MS", 40),
+            ("UWB_INIT2_MAC", 7),
+        ]
 
 
-async def test_one_initiator_writes_no_block_on_a_cell_that_has_one(cell, builder, hub):
+async def test_one_initiator_writes_the_tags_no_block_on_a_cell_that_has_one(
+    cell, builder, hub
+):
     await measure(cell, builder, hub)
     answer = await request(cell, builder, hub, "initiators", b=None)
     assert (answer["result"], answer["survey"]["initiators"]["overridden"]) == (
@@ -120,7 +127,44 @@ async def test_one_initiator_writes_no_block_on_a_cell_that_has_one(cell, builde
 
     assert answer["result"] == "committed"
     assert TAG not in writes
-    assert writes[A0][:2] == [("UWB_INIT2_MAC", 0), ("UWB_REF2_MM", 0)]
+    assert writes[A0][:3] == [
+        ("UWB_INIT2_MAC", 0),
+        ("UWB_BLOCK_MS", 20),
+        ("UWB_REF2_MM", 0),
+    ]
+
+
+async def test_a_commit_brings_in_an_anchor_left_on_one_initiator(cell, builder, hub):
+    for system_id in TIERS:
+        _store(cell, system_id, "UWB_INIT2_MAC", 7)
+        _store(cell, system_id, "UWB_BLOCK_MS", 40)
+    await measure(cell, builder, hub)
+    # 203 missed the last apply
+    _store(cell, 203, "UWB_INIT2_MAC", 0)
+    _store(cell, 203, "UWB_BLOCK_MS", 20)
+    writes = _record_writes(cell.ext)
+
+    answer = await commit(cell, builder, hub)
+
+    assert answer["result"] == "committed", answer["reason"]
+    # the tags run A0's block already
+    assert TAG not in writes
+    assert writes[203][:2] == [("UWB_BLOCK_MS", 40), ("UWB_INIT2_MAC", 7)]
+
+
+async def test_a_commit_waits_for_a0s_parameters(cell, builder, hub):
+    await measure(cell, builder, hub)
+    # the parameter list has not completed: A0 may yet turn out to have B
+    del cell.ext._protocol.devices[A0].params["UWB_INIT2_MAC"]
+    writes = _record_writes(cell.ext)
+
+    answer = await commit(cell, builder, hub)
+
+    assert (answer["result"], answer["reason"]) == (
+        "refused",
+        "A0's parameters are not read yet",
+    )
+    assert writes == {}
 
 
 async def test_going_back_to_one_initiator_clears_b_before_the_block(
@@ -164,6 +208,17 @@ async def test_the_operator_may_choose_any_other_anchor_as_b(cell, builder, hub)
     )
     stale = await request(cell, builder, hub, "initiators", b=B, revision=revision)
     assert (stale["result"], stale["reason"]) == ("refused", "stale")
+
+
+async def test_a_new_fit_keeps_the_operators_b(cell, builder, hub):
+    await measure(cell, builder, hub)
+    await request(cell, builder, hub, "initiators", b=205)
+
+    answer = await request(cell, builder, hub, "fit")
+
+    assert answer["result"] == "fitted"
+    initiators = answer["survey"]["initiators"]
+    assert (initiators["b"], initiators["overridden"]) == (205, True)
 
 
 async def test_a_tag_that_refuses_the_block_stops_the_commit(cell, builder, hub):
@@ -253,6 +308,59 @@ async def test_the_lock_warns_of_a_spare_round(cell, builder, hub):
     assert "spare-round" in [w["code"] for w in body["warnings"]]
 
 
+async def test_a_third_round_in_a_cell_with_b_is_no_spare_round(cell, builder, hub):
+    # a tag listens to two rounds at most: the third is no empty round to it
+    for system_id in TIERS:
+        _store(cell, system_id, "UWB_INIT2_MAC", 7)
+        _store(cell, system_id, "UWB_BLOCK_MS", 40)
+    body = await _lock(cell.ext, builder, hub)
+    assert "spare-round" not in [w["code"] for w in body["warnings"]]
+
+
+async def test_the_lock_names_b_while_it_is_offline(cell, builder, hub):
+    for system_id in TIERS:
+        _store(cell, system_id, "UWB_INIT2_MAC", 7)
+        _store(cell, system_id, "UWB_BLOCK_MS", 24)
+    cell.lose(B)
+    settings = cell.ext._inf_body(time.monotonic())["cellSettings"]
+    assert settings["secondInitiator"] == B
+
+    _store(cell, A0, "UWB_INIT2_MAC", 99)
+    body = await _lock(cell.ext, builder, hub)
+    entry = next(w for w in body["warnings"] if w["code"] == "b-unknown")
+    assert (entry["device"], entry["detail"]) == (
+        A0,
+        "RTLS anchor A0: B is UWB_MAC 99, which no known anchor has",
+    )
+
+
+async def test_the_lock_warns_of_an_anchor_that_stores_another_b(cell, builder, hub):
+    for system_id in TIERS:
+        _store(cell, system_id, "UWB_INIT2_MAC", 7)
+    _store(cell, 203, "UWB_INIT2_MAC", 5)
+    body = await _lock(cell.ext, builder, hub)
+    assert [
+        (w["device"], w["detail"]) for w in body["warnings"] if w["code"] == "b-differs"
+    ] == [(203, "RTLS anchor A2 stores B as UWB_MAC 5, A0 7")]
+
+
+async def test_the_lock_warns_of_an_anchor_that_does_not_hear_b(cell, builder, hub):
+    for system_id in TIERS:
+        _store(cell, system_id, "UWB_INIT2_MAC", 7)
+    _store(cell, 203, "UWB_REF2_MM", 5000, "uint32")
+    await cell.report(ids=[203])
+    body = await _lock(cell.ext, builder, hub)
+    assert [
+        (w["device"], w["detail"])
+        for w in body["warnings"]
+        if w["code"] == "b-not-heard"
+    ] == [(203, "RTLS anchor A2 does not hear B")]
+
+    await cell.report(ids=[203], rdev2=0.01)
+    body = await _lock(cell.ext, builder, hub)
+    assert "b-not-heard" not in [w["code"] for w in body["warnings"]]
+
+
 async def test_the_range_check_against_b_warns(cell, builder, hub):
     await cell.report(ids=[203], rdev2=0.12)
     body = await _lock(cell.ext, builder, hub)
@@ -280,6 +388,12 @@ async def test_a_cell_with_b_reads_its_rate_per_round(cell, builder, hub):
     assert writes[TAG] == [("UWB_BLOCK_MS", 24)]
 
 
+def test_a_block_that_does_not_split_into_its_rounds_runs_no_preset():
+    params = {"UWB_BLOCK_MS": 25, "UWB_INIT2_MAC": 7}
+    assert "UWB_BLOCK_MS" not in per_round(params)
+    assert per_round({**params, "UWB_BLOCK_MS": 24})["UWB_BLOCK_MS"] == 12
+
+
 async def test_a_new_session_reads_the_block_and_b_again(cell):
     import trio
 
@@ -298,3 +412,11 @@ async def test_a_new_session_reads_the_block_and_b_again(cell):
         24,
         B,
     )
+
+
+@pytest.mark.parametrize("name", ["UWB_BLOCK_MS", "UWB_INIT2_MAC"])
+async def test_a_block_or_b_read_back_is_pushed(cell, name):
+    # not left for the next refresh, 10 s later
+    cell.ext._inf_pending = False
+    cell.ext._on_param_cached(name)
+    assert cell.ext._inf_pending

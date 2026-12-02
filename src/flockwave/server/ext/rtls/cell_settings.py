@@ -27,6 +27,7 @@ from rtlslink.cell_settings import RATE_PRESETS, TX_GAIN_PARAM, rate_hz, tx_gain
 
 from flockwave.server.ext.show.extension import authorizes_flight
 
+from .initiators import BLOCK_PARAM as _BLOCK_PARAM
 from .initiators import cell_initiator2, per_round, rounds_of
 
 if TYPE_CHECKING:
@@ -41,7 +42,6 @@ __all__ = (
     "write_refusal",
 )
 
-_BLOCK_PARAM = "UWB_BLOCK_MS"
 _PARAM_TYPES = {_BLOCK_PARAM: "uint16", TX_GAIN_PARAM: "uint8"}
 _READ_TIMEOUT = 2.0
 
@@ -130,7 +130,7 @@ def cell_view(ext: "RtlsExtension") -> tuple[dict[str, Any], dict[int, _State]]:
     states = {m.system_id: _state(m, reference) for m in members}
     params = reference.params if reference is not None else {}
     block = params.get(_BLOCK_PARAM)
-    second = cell_initiator2(ext, anchor_views(ext)) if reference else None
+    _, second = cell_initiator2(ext, anchor_views(ext)) if reference else (0, None)
     summary = {
         "rateHz": rate_hz(per_round(params)),
         "blockMs": None if block is None else int(block),

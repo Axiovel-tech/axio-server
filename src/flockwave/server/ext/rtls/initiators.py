@@ -5,9 +5,9 @@ The one module that knows the firmware contract (AxioStack
 0 of the table; B is ``UWB_INIT2_MAC`` on every anchor, 0 for none; each
 anchor stores its surveyed range to B as ``UWB_REF2_MM``. The block holds
 one round per initiator, so a cell with B runs twice the preset's block.
-A survey commit applies the choice: the tags' block first, then on the
-anchors the block and B in the order that keeps the rounds inside the
-block, then each anchor's reference to B.
+A survey commit applies the choice: the tags' block first when it changes,
+then on the anchors the block and B in the order that keeps the rounds
+inside the block, then each anchor's reference to B.
 """
 
 from __future__ import annotations
@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
 import trio
+
+from .anchor_sleep import lacks_param
 
 if TYPE_CHECKING:
     from .anchor_lock import AnchorView, LockWarning
@@ -30,11 +32,11 @@ __all__ = (
     "REF2_PARAM",
     "apply_initiators",
     "cell_initiator2",
+    "initiator2_support",
     "initiator_lock_warnings",
     "per_round",
     "plan_initiators",
     "rounds_of",
-    "supports_initiator2",
 )
 
 INIT2_PARAM = "UWB_INIT2_MAC"
@@ -45,6 +47,8 @@ _TYPES = {BLOCK_PARAM: "uint16", INIT2_PARAM: "uint16", REF2_PARAM: "uint32"}
 #: RSTU per millisecond: a round of ``UWB_SLOTS_RR`` slots of
 #: ``UWB_SLOT_RSTU`` fits so many times in a block of ``UWB_BLOCK_MS``
 _RSTU_PER_MS = 1200
+#: the most rounds a tag listens to in a block (rtls-link-zephyr #458)
+_TAG_ROUNDS = 2
 
 
 def _params(ext: "RtlsExtension", system_id: int) -> dict[str, Any]:
@@ -61,15 +65,19 @@ def rounds_of(params: Mapping[str, Any]) -> int:
 
 def per_round(params: Mapping[str, Any]) -> dict[str, Any]:
     """An anchor's parameters with the block of one round, which is what a
-    rate preset names."""
+    rate preset names; without a block when it does not split evenly."""
     block = params.get(BLOCK_PARAM)
     if block is None:
         return dict(params)
-    return {**params, BLOCK_PARAM: int(block) // rounds_of(params)}
+    rounds = rounds_of(params)
+    if int(block) % rounds:
+        return {k: v for k, v in params.items() if k != BLOCK_PARAM}
+    return {**params, BLOCK_PARAM: int(block) // rounds}
 
 
 def spare_rounds(params: Mapping[str, Any]) -> int:
-    """How many more rounds A0's block holds than it has initiators."""
+    """How many more rounds A0's block holds than it has initiators, of
+    those a tag listens to."""
     try:
         block = int(params[BLOCK_PARAM])
         rounds = (block * _RSTU_PER_MS) // (
@@ -77,16 +85,21 @@ def spare_rounds(params: Mapping[str, Any]) -> int:
         )
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
         return 0
-    return max(0, rounds - rounds_of(params))
+    return max(0, min(rounds, _TAG_ROUNDS) - rounds_of(params))
 
 
-def supports_initiator2(ext: "RtlsExtension", system_id: int) -> bool:
-    """Whether the anchor's firmware has ``UWB_INIT2_MAC`` (cached)."""
+def initiator2_support(ext: "RtlsExtension", system_id: int) -> Optional[bool]:
+    """Whether the anchor's firmware has ``UWB_INIT2_MAC``; None while its
+    parameters are not read."""
     device = ext._require_protocol().devices.get(system_id)
-    return device is not None and INIT2_PARAM in device.params
+    if device is None:
+        return None
+    if INIT2_PARAM in device.params:
+        return True
+    return False if lacks_param(device, INIT2_PARAM) else None
 
 
-def _a0(ext: "RtlsExtension", views: Sequence["AnchorView"]) -> Optional["AnchorView"]:
+def _a0(views: Sequence["AnchorView"]) -> Optional["AnchorView"]:
     return next(
         (v for v in views if v["online"] and v["role"] == "anchor-initiator"), None
     )
@@ -94,18 +107,15 @@ def _a0(ext: "RtlsExtension", views: Sequence["AnchorView"]) -> Optional["Anchor
 
 def cell_initiator2(
     ext: "RtlsExtension", views: Sequence["AnchorView"]
-) -> Optional["AnchorView"]:
-    """The cell's B, as the online A0 stores it; None for none or unknown."""
-    a0 = _a0(ext, views)
+) -> tuple[int, Optional["AnchorView"]]:
+    """B's MAC as the online A0 stores it (0 for none, or while A0 is not
+    online) and B, online or not; None when no known anchor has that MAC."""
+    a0 = _a0(views)
     if a0 is None:
-        return None
+        return 0, None
     mac = int(_params(ext, a0["systemId"]).get(INIT2_PARAM) or 0)
-    if not mac:
-        return None
-    for view in views:
-        if view["online"] and _params(ext, view["systemId"]).get("UWB_MAC") == mac:
-            return view
-    return None
+    system_id = ext._anchor_system_ids().get(mac) if mac else None
+    return mac, next((v for v in views if v["systemId"] == system_id), None)
 
 
 @dataclass(frozen=True)
@@ -114,14 +124,12 @@ class InitiatorPlan:
 
     #: B's MAC, 0 for none
     b_mac: int
-    #: the block every device gets, None to leave the block as it is
-    block_ms: Optional[int]
+    #: the block every anchor gets
+    block_ms: int
+    #: whether the tags get it too: only when it changes A0's
+    tags: bool
     #: each anchor's ``UWB_REF2_MM``
     references: dict[int, int] = field(default_factory=dict)
-
-    @property
-    def json(self) -> dict[str, Any]:
-        return {"bMac": self.b_mac, "blockMs": self.block_ms}
 
 
 def plan_initiators(
@@ -134,20 +142,19 @@ def plan_initiators(
     or why they cannot be made. No plan when the anchors' firmware has no
     B and none is chosen: the commit then writes the positions only."""
     a0 = next((a for a in anchors if not a.boot_responder), None)
-    supported = a0 is not None and supports_initiator2(ext, a0.system_id)
-    if not supported:
+    supported = None if a0 is None else initiator2_support(ext, a0.system_id)
+    if supported is False or a0 is None:
         if b is None:
             return None, None
         return None, "The anchors' firmware has one initiator"
-    assert a0 is not None
+    if supported is None:
+        return None, "A0's parameters are not read yet"
     params = _params(ext, a0.system_id)
     block = params.get(BLOCK_PARAM)
-    rounds = 2 if b is not None else 1
-    target = None
-    if block is not None and rounds != rounds_of(params):
-        target = (int(block) // rounds_of(params)) * rounds
-    elif block is None and b is not None:
+    if block is None:
         return None, "A0's block is not read yet"
+    rounds = 2 if b is not None else 1
+    target = (int(block) // rounds_of(params)) * rounds
     by_id = {anchor.system_id: anchor for anchor in anchors}
     references = {}
     for anchor in anchors:
@@ -157,7 +164,7 @@ def plan_initiators(
             round(measured.range_m * 1000) if usable and measured else 0
         )
     b_mac = 0 if b is None else by_id[b].mac
-    return InitiatorPlan(b_mac, target, references), None
+    return InitiatorPlan(b_mac, target, target != int(block), references), None
 
 
 async def _write(
@@ -194,11 +201,11 @@ async def _write_each(
 async def apply_initiators(
     ext: "RtlsExtension", anchors: Sequence["Anchor"], plan: InitiatorPlan
 ) -> tuple[dict[str, dict[str, Any]], set[int]]:
-    """Writes the plan: the tags' block, then on the anchors the block and B
-    in the order that keeps the rounds inside the block, then the references
-    to B. Returns the failed devices' ``results`` entries and the anchors
-    that did not take every write. A tag that fails stops the apply before
-    any anchor is written."""
+    """Writes the plan: the tags' block when it changes, then on the anchors
+    the block and B in the order that keeps the rounds inside the block,
+    then the references to B. Returns the failed devices' ``results``
+    entries and the anchors that did not take every write. A tag that fails
+    stops the apply before any anchor is written."""
     from .cell_settings import tag_ids
 
     results: dict[str, dict[str, Any]] = {}
@@ -212,7 +219,7 @@ async def apply_initiators(
             failed.add(system_id)
 
     ids = [anchor.system_id for anchor in anchors]
-    if plan.block_ms is not None:
+    if plan.tags:
         tags = tag_ids(ext)
         fail(
             await _write_each(
@@ -229,10 +236,9 @@ async def apply_initiators(
         and int(_params(ext, system_id).get(REF2_PARAM) or 0) != 0
     ]
     fail(await _write_each(ext, stale, REF2_PARAM, dict.fromkeys(stale, 0)))
-    steps = [(INIT2_PARAM, plan.b_mac)]
-    if plan.block_ms is not None:
-        block_step = (BLOCK_PARAM, plan.block_ms)
-        steps = [block_step, *steps] if plan.b_mac else [*steps, block_step]
+    steps = [(BLOCK_PARAM, plan.block_ms), (INIT2_PARAM, plan.b_mac)]
+    if not plan.b_mac:
+        steps.reverse()
     for name, value in steps:
         live = [system_id for system_id in ids if system_id not in failed]
         fail(await _write_each(ext, live, name, dict.fromkeys(live, value)))
@@ -245,13 +251,15 @@ def initiator_lock_warnings(
     ext: "RtlsExtension", views: Sequence["AnchorView"]
 ) -> list["LockWarning"]:
     """The lock preflight's warnings on the cell's initiators: A's power,
-    A's and B's battery, and a block with a spare round."""
+    A's and B's battery, a B no known anchor has, an anchor that stores
+    another B or does not hear B, and a block with a spare round."""
+    from .anchor_lock import _warning
     from .survey_initiators import Member, Power, power_warnings
 
-    a0 = _a0(ext, views)
+    a0 = _a0(views)
     if a0 is None:
         return []
-    b = cell_initiator2(ext, views)
+    mac, b = cell_initiator2(ext, views)
 
     def member(view: "AnchorView") -> Member:
         return Member(
@@ -262,23 +270,46 @@ def initiator_lock_warnings(
     for entry in power_warnings(member(a0), None if b is None else member(b)):
         name = next(v["name"] for v in views if v["systemId"] == entry["device"])
         warnings.append(
-            {
-                "code": entry["code"],
-                "device": entry["device"],
-                "detail": f"{name}: {entry['detail']}",
-            }
+            _warning(entry["code"], entry["device"], f"{name}: {entry['detail']}")
         )
-    params = _params(ext, a0["systemId"])
-    spare = spare_rounds(params)
+    if mac and b is None:
+        warnings.append(
+            _warning(
+                "b-unknown",
+                a0["systemId"],
+                f"{a0['name']}: B is UWB_MAC {mac}, which no known anchor has",
+            )
+        )
+    for view in views:
+        if not view["online"] or view is a0:
+            continue
+        system_id, name, stats = view["systemId"], view["name"], view["stats"]
+        params = _params(ext, system_id)
+        if INIT2_PARAM in params and int(params[INIT2_PARAM] or 0) != mac:
+            warnings.append(
+                _warning(
+                    "b-differs",
+                    system_id,
+                    f"{name} stores B as UWB_MAC {params[INIT2_PARAM]}, A0 {mac}",
+                )
+            )
+        if (
+            stats
+            and stats.get("powerState") in (None, "operating")
+            and int(params.get(REF2_PARAM) or 0)
+            and stats.get("rangeDeviation2M") is None
+        ):
+            warnings.append(
+                _warning("b-not-heard", system_id, f"{name} does not hear B")
+            )
+    spare = spare_rounds(_params(ext, a0["systemId"]))
     if spare:
         warnings.append(
-            {
-                "code": "spare-round",
-                "device": a0["systemId"],
-                "detail": (
-                    f"{a0['name']}: the block holds {spare} round(s) more than the "
-                    "cell has initiators; tags listen to an empty round in every block"
-                ),
-            }
+            _warning(
+                "spare-round",
+                a0["systemId"],
+                f"{a0['name']}: the block holds {spare} round(s) more than the "
+                "cell has initiators; tags listen to an empty round in every block",
+            )
         )
     return warnings

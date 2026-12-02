@@ -219,6 +219,13 @@ def test_the_time_references_power(power, expected):
     assert [c for c in _codes(entries) if c[0] in power_codes] == expected
 
 
+def test_no_pack_says_what_a_reports():
+    members, shares = _bench(power={101: Power(input="usb")})
+    by_id = {m.system_id: m for m in members}
+    entry = warnings(members, shares, ROUNDS, by_id[101], by_id[108])[0]
+    assert "reports no battery voltage" in entry["detail"]
+
+
 def test_the_battery_text_carries_the_charge():
     members, shares = _bench(power={101: BATTERY})
     by_id = {m.system_id: m for m in members}
@@ -269,12 +276,41 @@ def test_a0_outside_the_free_pick_gets_the_best_partner():
     assert choice.free.a == 101
 
 
-def test_the_free_pick_on_a0_is_shown_as_it_is():
+def test_a_free_pick_on_a0_is_still_the_time_reference():
     members, shares = _bench()
     choice = choose(members, shares, ROUNDS, time_reference=101, supported=True)
-    assert choice.recommended.role == "heard"
+    assert choice.recommended.role == "time-reference"
     assert choice.free is None
     assert "time-ref-not-a0" not in [e["code"] for e in choice.warnings]
+
+
+def test_a0_on_battery_hears_of_a_free_pair_both_on_external_power():
+    # 1+8 is no candidate; the free pick, 3+6, has both on PoE, so power
+    # does not decide its roles
+    members, shares = _bench(power={101: BATTERY, 103: EXTERNAL, 106: EXTERNAL})
+    shares[101, 108] = 0.7
+    choice = choose(members, shares, ROUNDS, time_reference=101, supported=True)
+    assert choice.free.role != "power"
+    advice = [e for e in choice.warnings if e["code"] == "time-ref-not-a0"]
+    assert _codes(advice) == [("time-ref-not-a0", choice.free.a, 101)]
+
+
+def test_a_weak_pick_says_when_only_the_pairs_with_a0_fail():
+    members, shares = _bench()
+    for responder in BENCH:
+        if responder != 101:
+            shares[101, responder] = 0.5
+    choice = choose(members, shares, ROUNDS, time_reference=101, supported=True)
+    assert choice.recommended.weak and not choice.free.weak
+    weak = next(e for e in choice.warnings if e["code"] == "recommendation-weak")
+    assert weak["detail"].startswith("no pair with A is heard well")
+
+
+def test_without_a0_in_the_group_there_is_no_pick():
+    members, shares = _bench()
+    choice = choose(members, shares, ROUNDS, time_reference=None, supported=False)
+    assert (choice.a, choice.b, choice.json["recommended"]) == (None, None, None)
+    assert choice.warnings == []
 
 
 def test_an_override_is_marked_and_warned_on():
@@ -285,7 +321,7 @@ def test_an_override_is_marked_and_warned_on():
         "a": 101,
         "b": 108,
         "weak": False,
-        "role": "power",
+        "role": "time-reference",
     }
 
     single = choice.with_b(None)

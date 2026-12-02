@@ -2,10 +2,10 @@
 
 A cell's initiator A leads round 0 and is its time reference: the whole
 cell stops when A stops. An optional initiator B leads round 1. The rule
-(AxioStack ``output/dual-initiator-impl-2026-12-02/RULE.md``): A and B are
-the two well-heard anchors that, between them, are closest to every other
-anchor; A is the one on external power. It uses survey data only, with no
-signal-level threshold and no venue parameter.
+(AxioStack ``contracts/rtls-client-api.md``, "The recommendation"): A and
+B are the two well-heard anchors that, between them, are closest to every
+other anchor; A is the one on external power. It uses survey data only,
+with no signal-level threshold and no venue parameter.
 
 The firmware makes A the anchor in row 0 of the table (A0). The survey
 cannot change that row, so the pick that can be committed is the rule
@@ -73,15 +73,6 @@ class Power:
     @property
     def external(self) -> bool:
         return self.input in EXTERNAL_INPUTS
-
-    @property
-    def json(self) -> dict[str, Any]:
-        return {
-            "input": self.input,
-            "percent": self.percent,
-            "warning": self.warning,
-            "low": self.low,
-        }
 
     @classmethod
     def from_stats(cls, stats: Mapping[str, Any]) -> Power:
@@ -292,8 +283,8 @@ def power_warnings(a: Member, b: Optional[Member]) -> list[dict[str, Any]]:
                 "time-ref-no-pack",
                 a.system_id,
                 None,
-                "A, the time reference, has no battery behind its external power: "
-                "a pulled cable stops the cell",
+                "A, the time reference, is on external power and reports no "
+                "battery voltage: a pulled cable may stop the cell",
             )
         )
     for role, member in (("A", a), ("B", b)):
@@ -315,10 +306,12 @@ def warnings(
     b: Optional[Member],
     *,
     weak: bool = False,
+    free_heard: bool = False,
 ) -> list[dict[str, Any]]:
     """The warnings on the initiators ``a`` and ``b`` (None: one initiator)
     of a surveyed group, as survey gate entries. ``weak``: the recommendation
-    they come from passed no candidate filter. None blocks a commit."""
+    they come from passed no candidate filter; ``free_heard``: a pair without
+    A passed it. None blocks a commit."""
     entries = power_warnings(a, b)
     initiators = [(role, m) for role, m in (("A", a), ("B", b)) if m is not None]
     ids = {m.system_id for _, m in initiators}
@@ -387,13 +380,13 @@ def warnings(
                 )
             )
     if weak:
+        pairs = "no pair with A" if free_heard else "no pair of anchors"
         entries.append(
             _entry(
                 "recommendation-weak",
                 None,
                 None,
-                "no pair of anchors is heard well by every other anchor; "
-                "check the links listed",
+                f"{pairs} is heard well by every other anchor; check the links listed",
             )
         )
     return entries
@@ -402,8 +395,9 @@ def warnings(
 @dataclass(frozen=True)
 class Choice:
     """The initiators of a fitted survey: the rule's pick and B as the
-    operator chose it. A is the group's A0 (``time_reference``) whenever it
-    is in the group; ``supported`` says whether the anchors can take a B."""
+    operator chose it. A is the group's A0 (``time_reference``), and there
+    is no pick without it; ``supported`` says whether the anchors can take
+    a B."""
 
     members: tuple[Member, ...]
     shares: Mapping[tuple[int, int], float]
@@ -411,16 +405,14 @@ class Choice:
     time_reference: Optional[int]
     supported: bool
     recommended: Optional[Recommendation]
-    #: the rule's pick with A free, when it differs from ``recommended``
+    #: the rule's pick with A free, when its A is not A0
     free: Optional[Recommendation]
     b: Optional[int]
     overridden: bool = False
 
     @property
     def a(self) -> Optional[int]:
-        if self.time_reference is not None:
-            return self.time_reference
-        return None if self.recommended is None else self.recommended.a
+        return self.time_reference
 
     def with_b(self, b: Optional[int]) -> Choice:
         recommended = None if self.recommended is None else self.recommended.b
@@ -435,30 +427,35 @@ class Choice:
         if a is None:
             return []
         weak = self.recommended is not None and self.recommended.weak
-        entries = warnings(
-            self.members, self.shares, self.rounds, a, self._member(self.b), weak=weak
-        )
         free = self.free
+        entries = warnings(
+            self.members,
+            self.shares,
+            self.rounds,
+            a,
+            self._member(self.b),
+            weak=weak,
+            free_heard=free is not None and not free.weak,
+        )
+        free_a = None if free is None else self._member(free.a)
         # only power is worth a new table: the other criteria only break ties
         # between anchors that serve as A equally well
         if (
-            free is not None
-            and free.a != self.a
-            and free.role == "power"
+            free_a is not None
+            and free_a is not a
+            and free_a.power.external
             and not a.power.external
         ):
             entries.append(
-                {
-                    "code": "time-ref-not-a0",
-                    "device": free.a,
-                    "peer": self.a,
-                    "detail": (
-                        "the first is on external power and A0, the second, is "
-                        "not: it would be the better time reference. Re-provision "
-                        "the anchor table to change it, then survey again; this "
-                        "commit applies B only"
-                    ),
-                }
+                _entry(
+                    "time-ref-not-a0",
+                    free_a.system_id,
+                    a.system_id,
+                    "the first is on external power and A0, the second, is not: "
+                    "it would be the better time reference. Re-provision the "
+                    "anchor table to change it, then survey again; this commit "
+                    "applies B only",
+                )
             )
         return entries
 
@@ -483,11 +480,11 @@ def choose(
     supported: bool,
 ) -> Choice:
     """The rule's pick for the group, held to A = ``time_reference`` (the
-    group's A0, None when it is not in the group), with B as recommended;
-    without ``supported`` B starts unset."""
+    group's A0, None when it is not in the group: then there is none), with
+    B as recommended; without ``supported`` B starts unset."""
     free = recommend(members, shares)
-    recommended = free
-    if time_reference is not None and free is not None and free.a != time_reference:
+    recommended = None
+    if time_reference is not None and free is not None:
         recommended = recommend(members, shares, time_reference=time_reference)
     b = recommended.b if recommended is not None and supported else None
     return Choice(
@@ -497,6 +494,10 @@ def choose(
         time_reference=time_reference,
         supported=supported,
         recommended=recommended,
-        free=free if free != recommended else None,
+        free=(
+            free
+            if recommended is not None and free is not None and free.a != recommended.a
+            else None
+        ),
         b=b,
     )

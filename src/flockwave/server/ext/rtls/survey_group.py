@@ -4,7 +4,7 @@ in which they lead its steps."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 from rtlslink.cell_settings import RATE_PRESETS
 from rtlslink.survey import MAX_GROUP
@@ -12,13 +12,13 @@ from rtlslink.survey import MAX_GROUP
 from flockwave.server.model.uav import UAV
 
 from .anchor_lock import AnchorView, anchor_views, lock_refusal
+from .initiators import BLOCK_PARAM as _BLOCK_PARAM
+from .initiators import _params
 
 if TYPE_CHECKING:
     from .extension import RtlsExtension
 
 __all__ = ("Anchor", "block_ms", "select_group", "step_order")
-
-_BLOCK_PARAM = "UWB_BLOCK_MS"
 
 
 @dataclass(frozen=True)
@@ -30,13 +30,6 @@ class Anchor:
     mac: int
     #: it boots as a responder, so its ``rnghz`` says it hears its initiator
     boot_responder: bool
-
-
-def _params(ext: "RtlsExtension", system_id: int) -> dict[str, Any]:
-    from .extension import _decoded_device_params
-
-    device = ext._require_protocol().devices.get(system_id)
-    return {} if device is None else _decoded_device_params(device)
 
 
 def _slot(ext: "RtlsExtension", system_id: int) -> int:

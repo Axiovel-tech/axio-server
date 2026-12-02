@@ -30,11 +30,7 @@ import trio
 from rtlslink.survey import ROLE_RESPONDER, SurveyAnchor, hold_for, time_limit
 
 from .cell_settings import write_refusal
-from .initiators import (
-    apply_initiators,
-    plan_initiators,
-    supports_initiator2,
-)
+from .initiators import apply_initiators, initiator2_support, plan_initiators
 from .survey_commit import (
     CONFIRM_TIMEOUT,
     CommitRefused,
@@ -358,7 +354,10 @@ class Survey:
         except SurveyFitError as ex:
             return "refused", str(ex)
         run.frame, run.placement, run.fit = frame, placement, fit
-        run.choice = self._choice(run, fit)
+        old, run.choice = run.choice, self._choice(run, fit)
+        # a frame or placement moves the anchors rigidly: the operator's B holds
+        if old is not None and old.overridden and run.choice.supported:
+            run.choice = run.choice.with_b(old.b)
         run.commit = run.plan = self.reason = None
         self._notify()
         return "fitted", None
@@ -376,6 +375,8 @@ class Survey:
         b, choice = body.get("b"), run.choice
         if b is not None and (type(b) is not int or b not in run.ids):
             raise ValueError(f"Not an anchor of the survey: {b!r}")
+        if choice.a is None:
+            return "refused", "A0, the time reference, is not in the survey"
         if b is not None and b == choice.a:
             return "refused", "B must be another anchor than A"
         if b is not None and not choice.supported:
@@ -457,7 +458,7 @@ class Survey:
             inlier_shares(run.measurements, run.rounds),
             run.rounds,
             time_reference=a0,
-            supported=a0 is not None and supports_initiator2(ext, a0),
+            supported=a0 is not None and initiator2_support(ext, a0) is not False,
         )
 
     def _commit_refusal(self, run: _Run, fit: SurveyFit) -> Optional[str]:
@@ -472,10 +473,10 @@ class Survey:
         )
 
     async def _write_and_confirm(self, run: _Run, plan: Plan) -> bool:
-        """Writes every anchor of the group its position and waits until
-        each reports the new survey ID; whether every anchor did both. The
-        ID is the one an anchor reports, never the -1 of a restart, which a
-        simulated anchor does not show."""
+        """Applies the plan's initiators, writes every anchor that took them
+        its position and waits until each reports the new survey ID; whether
+        every anchor did all. The ID is the one an anchor reports, never the
+        -1 of a restart, which a simulated anchor does not show."""
         ext, survey_id = self._ext, plan.survey_id
         running: list[int] = []
         commit = run.commit = {"surveyId": survey_id, "results": {}, "running": running}

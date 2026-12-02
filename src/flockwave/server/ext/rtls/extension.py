@@ -1298,7 +1298,8 @@ class RtlsExtension(Extension):
         self._cluster_clock.on_stats(system_id, data)
         if _is_anchor_stats(role):
             await self._follow_advertised_survey(system_id, data, now)
-            # the dump at discovery read them for its first report
+            # a session change after the first report (whose parameters the
+            # dump at discovery has just read) may come from a write past us
             running = body.get("cellConfig")
             if previous and running not in (None, previous.get("cellConfig")):
                 await self._read_cell_params(system_id)
@@ -2453,9 +2454,11 @@ class RtlsExtension(Extension):
 
     def _on_param_cached(self, name: str) -> None:
         """A parameter entered a device's cache: the anchors on the map
-        follow, and a position that changed is pushed."""
+        follow, and a position, block or B that changed is pushed."""
+        from .initiators import BLOCK_PARAM, INIT2_PARAM
+
         self._sync_anchor_beacons()
-        if name == anchor_location.PARAM:
+        if name in (anchor_location.PARAM, BLOCK_PARAM, INIT2_PARAM):
             self._inf_pending = True
 
     def _sync_anchor_beacons(self) -> None:
