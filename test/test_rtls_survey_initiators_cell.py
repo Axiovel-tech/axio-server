@@ -262,6 +262,35 @@ async def test_an_anchor_that_refuses_b_keeps_its_position(cell, builder, hub):
     assert "UWB_LOC" not in [name for name, _ in writes[203]]
 
 
+async def test_choosing_b_again_after_a0_refused_it_keeps_the_rate(cell, builder, hub):
+    await measure(cell, builder, hub)
+    a0 = cell.devices[A0]
+    handle = a0.handle
+    refused = []
+
+    def refuse_init2_once(data):
+        if b"UWB_INIT2_MAC" in data and not refused:
+            refused.append(True)
+            a0.set_result = PARAM_ACK_FAILED
+            try:
+                return handle(data)
+            finally:
+                a0.set_result = 0
+        return handle(data)
+
+    a0.handle = refuse_init2_once
+    answer = await commit(cell, builder, hub)
+    assert answer["result"] == "incomplete"
+
+    await request(cell, builder, hub, "initiators", b=B)
+    writes = _record_writes(cell.ext)
+    answer = await commit(cell, builder, hub)
+
+    assert answer["result"] == "committed", answer["reason"]
+    assert ("UWB_BLOCK_MS", 40) in writes[A0]
+    assert ("UWB_BLOCK_MS", 80) not in writes[A0]
+
+
 async def test_firmware_without_b_commits_the_positions_only(
     dialect, nursery, autojump_clock, builder, hub
 ):

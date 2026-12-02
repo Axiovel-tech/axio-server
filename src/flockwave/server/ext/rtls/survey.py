@@ -30,7 +30,12 @@ import trio
 from rtlslink.survey import ROLE_RESPONDER, SurveyAnchor, hold_for, time_limit
 
 from .cell_settings import write_refusal
-from .initiators import apply_initiators, initiator2_support, plan_initiators
+from .initiators import (
+    apply_initiators,
+    initiator2_support,
+    plan_initiators,
+    round_block,
+)
 from .survey_commit import (
     CONFIRM_TIMEOUT,
     CommitRefused,
@@ -110,6 +115,9 @@ class _Run:
     measurements: dict[tuple[int, int], DirectedRange] = field(default_factory=dict)
     step: int = 1
     fit: Optional[SurveyFit] = None
+    #: one round's block before the run's first commit, which every later
+    #: commit of the run keeps
+    round_block_ms: Optional[int] = None
     #: the initiators recommended for the fit and as the operator chose them
     choice: Optional[Choice] = None
     #: the ``commit`` member of the state
@@ -434,8 +442,10 @@ class Survey:
         """A new plan with the writes of the chosen initiators, kept with it
         so that a retry writes the same."""
         b = None if run.choice is None else run.choice.b
+        if run.round_block_ms is None:
+            run.round_block_ms = round_block(self._ext, run.anchors)
         initiators, reason = plan_initiators(
-            self._ext, run.anchors, b, run.measurements
+            self._ext, run.anchors, b, run.measurements, run.round_block_ms
         )
         return replace(plan, initiators=initiators), reason
 

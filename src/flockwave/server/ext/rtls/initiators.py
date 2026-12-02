@@ -63,6 +63,17 @@ def rounds_of(params: Mapping[str, Any]) -> int:
     return 2 if int(params.get(INIT2_PARAM) or 0) else 1
 
 
+def round_block(ext: "RtlsExtension", anchors: Sequence["Anchor"]) -> Optional[int]:
+    """One round's block of the group's A0 as it runs now; None while it
+    is not read."""
+    a0 = next((a for a in anchors if not a.boot_responder), None)
+    if a0 is None:
+        return None
+    params = _params(ext, a0.system_id)
+    block = params.get(BLOCK_PARAM)
+    return None if block is None else int(block) // rounds_of(params)
+
+
 def per_round(params: Mapping[str, Any]) -> dict[str, Any]:
     """An anchor's parameters with the block of one round, which is what a
     rate preset names; without a block when it does not split evenly."""
@@ -137,10 +148,14 @@ def plan_initiators(
     anchors: Sequence["Anchor"],
     b: Optional[int],
     measurements: Mapping[tuple[int, int], "DirectedRange"],
+    round_block: Optional[int] = None,
 ) -> tuple[Optional[InitiatorPlan], Optional[str]]:
     """The writes of a commit whose B is ``b`` (system ID, None for none),
     or why they cannot be made. No plan when the anchors' firmware has no
-    B and none is chosen: the commit then writes the positions only."""
+    B and none is chosen: the commit then writes the positions only.
+    ``round_block`` is one round's block as the cell ran it before the
+    survey: a commit that wrote A0's block but not its B leaves the two
+    disagreeing."""
     a0 = next((a for a in anchors if not a.boot_responder), None)
     supported = None if a0 is None else initiator2_support(ext, a0.system_id)
     if supported is False or a0 is None:
@@ -154,7 +169,9 @@ def plan_initiators(
     if block is None:
         return None, "A0's block is not read yet"
     rounds = 2 if b is not None else 1
-    target = (int(block) // rounds_of(params)) * rounds
+    if round_block is None:
+        round_block = int(block) // rounds_of(params)
+    target = round_block * rounds
     by_id = {anchor.system_id: anchor for anchor in anchors}
     references = {}
     for anchor in anchors:
