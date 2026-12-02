@@ -249,6 +249,19 @@ def test_a_is_held_to_a0_and_the_free_pick_is_named():
     assert "on external power" in advice[0]["detail"]
 
 
+def test_no_advice_when_a0_is_on_external_power_too():
+    # the bench on 12-02: A0 on PoE, Mac 8 on USB and heard a little better
+    members, shares = _bench(
+        power={101: EXTERNAL, 108: Power(input="usb", voltage=4.1)}
+    )
+    shares = {**shares, **{(108, r): 1.0 for r in (102, 103, 104, 105, 106, 107)}}
+    shares[(101, 104)] = 0.95
+    choice = choose(members, shares, ROUNDS, time_reference=101, supported=True)
+    assert (choice.a, choice.b) == (101, 108)
+    assert choice.free is not None and choice.free.role == "heard"
+    assert "time-ref-not-a0" not in [e["code"] for e in choice.warnings]
+
+
 def test_a0_outside_the_free_pick_gets_the_best_partner():
     members, shares = _bench()
     choice = choose(members, shares, ROUNDS, time_reference=103, supported=True)

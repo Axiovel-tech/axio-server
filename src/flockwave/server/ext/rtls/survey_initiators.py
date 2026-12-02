@@ -439,17 +439,24 @@ class Choice:
             self.members, self.shares, self.rounds, a, self._member(self.b), weak=weak
         )
         free = self.free
-        if free is not None and free.a != self.a:
+        # only power is worth a new table: the other criteria only break ties
+        # between anchors that serve as A equally well
+        if (
+            free is not None
+            and free.a != self.a
+            and free.role == "power"
+            and not a.power.external
+        ):
             entries.append(
                 {
                     "code": "time-ref-not-a0",
                     "device": free.a,
                     "peer": self.a,
                     "detail": (
-                        "the first is the recommended time reference, not A0, the "
-                        f"second ({_ROLE_REASONS[free.role]}): re-provision the anchor "
-                        "table to change it, then survey again; this commit applies "
-                        "B only"
+                        "the first is on external power and A0, the second, is "
+                        "not: it would be the better time reference. Re-provision "
+                        "the anchor table to change it, then survey again; this "
+                        "commit applies B only"
                     ),
                 }
             )
@@ -465,14 +472,6 @@ class Choice:
             "recommended": None if self.recommended is None else self.recommended.json,
             "warnings": self.warnings,
         }
-
-
-_ROLE_REASONS = {
-    "power": "it is on external power",
-    "heard": "it is the better heard",
-    "low": "it is the low one",
-    "mac": "it has the lower MAC",
-}
 
 
 def choose(
