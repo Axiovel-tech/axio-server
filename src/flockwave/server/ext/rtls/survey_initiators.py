@@ -446,9 +446,10 @@ class Choice:
                     "device": free.a,
                     "peer": self.a,
                     "detail": (
-                        f"the rule would make it A ({_ROLE_REASONS[free.role]}); "
-                        "A stays A0 until the anchor table changes, which needs a "
-                        "reboot and a new survey"
+                        "the first is the recommended time reference, not A0, the "
+                        f"second ({_ROLE_REASONS[free.role]}): re-provision the anchor "
+                        "table to change it, then survey again; this commit applies "
+                        "B only"
                     ),
                 }
             )

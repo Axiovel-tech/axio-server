@@ -260,3 +260,23 @@ async def test_a_cell_with_b_reads_its_rate_per_round(cell, builder, hub):
     writes = _record_writes(cell.ext)
     await _request(cell.ext, builder, hub, rateHz=83)
     assert writes[TAG] == [("UWB_BLOCK_MS", 24)]
+
+
+async def test_a_new_session_reads_the_block_and_b_again(cell):
+    import trio
+
+    for system_id in TIERS:
+        set_fake_param(cell.devices[system_id], "UWB_INIT2_MAC", 7, "uint16")
+        set_fake_param(cell.devices[system_id], "UWB_BLOCK_MS", 24, "uint16")
+    # written past this server: its cache still has the old cell
+    settings = cell.ext._inf_body(time.monotonic())["cellSettings"]
+    assert (settings["blockMs"], settings["secondInitiator"]) == (20, None)
+
+    await cell.report(cellcfg=4242.0)
+    await trio.sleep(1)
+    settings = cell.ext._inf_body(time.monotonic())["cellSettings"]
+    assert (settings["rateHz"], settings["blockMs"], settings["secondInitiator"]) == (
+        83,
+        24,
+        B,
+    )

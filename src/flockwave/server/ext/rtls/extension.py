@@ -1298,6 +1298,10 @@ class RtlsExtension(Extension):
         self._cluster_clock.on_stats(system_id, data)
         if _is_anchor_stats(role):
             await self._follow_advertised_survey(system_id, data, now)
+            # the dump at discovery read them for its first report
+            running = body.get("cellConfig")
+            if previous and running not in (None, previous.get("cellConfig")):
+                await self._read_cell_params(system_id)
         # STATS_FIELDS is the SDK's required legacy set of a tag; newer stats
         # (``slp`` sleep state, ``vbat`` battery voltage, the cluster clock)
         # are optional and must not gate the broadcast, or firmware without
@@ -1334,6 +1338,21 @@ class RtlsExtension(Extension):
             }
             for entry in table.entries
         ]
+
+    async def _read_cell_params(self, system_id: int) -> None:
+        """Reads an anchor's block and second initiator again: it runs
+        another session, and they may have been written past this server."""
+        from .initiators import BLOCK_PARAM, INIT2_PARAM
+
+        device = self._protocol.devices.get(system_id) if self._protocol else None
+        if device is None:
+            return
+        for name in (BLOCK_PARAM, INIT2_PARAM):
+            if name == INIT2_PARAM and name not in device.params:
+                continue
+            request = self._require_protocol().request_param_read(system_id, name)
+            if request is not None:
+                await self._send(*request)
 
     async def _follow_advertised_survey(
         self, system_id: int, data: dict[str, Any], now: float
