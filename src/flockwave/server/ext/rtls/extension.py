@@ -1302,7 +1302,7 @@ class RtlsExtension(Extension):
             # dump at discovery has just read) may come from a write past us
             running = body.get("cellConfig")
             if previous and running not in (None, previous.get("cellConfig")):
-                await self._read_cell_params(system_id)
+                await self._read_cell_params(system_id, block=True)
         # STATS_FIELDS is the SDK's required legacy set of a tag; newer stats
         # (``slp`` sleep state, ``vbat`` battery voltage, the cluster clock)
         # are optional and must not gate the broadcast, or firmware without
@@ -1340,17 +1340,17 @@ class RtlsExtension(Extension):
             for entry in table.entries
         ]
 
-    async def _read_cell_params(self, system_id: int) -> None:
-        """Reads an anchor's block and second initiator again: it runs
-        another session, and they may have been written past this server."""
-        from .initiators import BLOCK_PARAM, INIT2_PARAM
+    async def _read_cell_params(self, system_id: int, *, block: bool) -> None:
+        """Reads an anchor's second initiator and reference to it again, and
+        with ``block`` its block: it runs another session or survey, and
+        they may have been written past this server."""
+        from .initiators import BLOCK_PARAM, INIT2_PARAM, REF2_PARAM
 
         device = self._protocol.devices.get(system_id) if self._protocol else None
         if device is None:
             return
-        for name in (BLOCK_PARAM, INIT2_PARAM):
-            if name == INIT2_PARAM and name not in device.params:
-                continue
+        names = [name for name in (INIT2_PARAM, REF2_PARAM) if name in device.params]
+        for name in [BLOCK_PARAM, *names] if block else names:
             request = self._require_protocol().request_param_read(system_id, name)
             if request is not None:
                 await self._send(*request)
@@ -1378,6 +1378,8 @@ class RtlsExtension(Extension):
             )
             if request is not None:
                 await self._send(*request)
+            if asked_for != advertised:
+                await self._read_cell_params(system_id, block=False)
 
     async def _flush_pending_stats(self, now: float) -> None:
         """Broadcast any cached stats snapshot that is newer than the last

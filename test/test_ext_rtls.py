@@ -193,6 +193,7 @@ async def test_inf_empty_before_discovery(extension, builder, hub):
             "txGain": None,
             "reference": None,
             "secondInitiator": None,
+            "secondInitiatorMac": None,
             "differ": [],
             "unknown": [],
         },

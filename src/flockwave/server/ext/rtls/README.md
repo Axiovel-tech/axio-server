@@ -145,10 +145,12 @@ enables it.
   holds one round per initiator, so a rate preset names one round's block.
   A survey recommends B from its inlier shares and fitted positions
   (`survey_initiators.py`, no threshold but the 0.9 share) and the commit
-  writes it, tags' block first when it changes. When A0 is not on external
-  power and another candidate is, the survey says so (`time-ref-not-a0`):
-  changing A needs a new table and a reboot. The writes are in
-  `initiators.py` alone.
+  writes it, every online tag's block first. A commit stops, and asks for a
+  new survey, as soon as an anchor of the group restarts, moves or is lost
+  while it writes; a cell apply drops a held commit, so a retry cannot undo
+  it. When A0 is not on external power and another candidate is, the survey
+  says so (`time-ref-not-a0`): changing A needs a new table and a reboot.
+  The writes are in `initiators.py` alone.
 - **A height group is "about the same height".** With one height group in
   the frame its anchors share one height exactly: ranges within one plane
   cannot tell heights apart, and the survey is `planar`. With two or more,

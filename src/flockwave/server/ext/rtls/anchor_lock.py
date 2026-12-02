@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Optional, TypedDict
 import trio
 
 from .cell_settings import cell_warnings
-from .initiators import initiator_lock_warnings
+from .initiators import initiator_lock_warnings, read_initiator_params
 from .survey_view import survey_warnings
 
 if TYPE_CHECKING:
@@ -167,6 +167,9 @@ async def handle_lock_request(
             f"Invalid action: {action!r} (expected status, lock or unlock)"
         )
     views = anchor_views(ext)
+    if action != "unlock":
+        await read_initiator_params(ext, views)
+        views = anchor_views(ext)
     warnings = (
         lock_warnings(views)
         + initiator_lock_warnings(ext, views)

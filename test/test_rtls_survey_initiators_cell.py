@@ -12,8 +12,19 @@ from cell_settings_support import _record_writes, _request
 from rtls_support import set_fake_param
 from rtlslink.dialect import load_dialect
 from rtlslink.protocol import PARAM_ACK_FAILED
-from survey_support import DUAL_PARAMS, TIERS, commit, measure, request, survey_cell
+from survey_support import (
+    DUAL_PARAMS,
+    TIERS,
+    commit,
+    forget,
+    measure,
+    mute,
+    request,
+    survey_cell,
+)
+from survey_support import store as _store
 
+from flockwave.server.ext.rtls import initiators
 from flockwave.server.ext.rtls.initiators import per_round
 from flockwave.server.message_hub import MessageHub
 from flockwave.server.model.builders import FlockwaveMessageBuilder
@@ -44,14 +55,6 @@ async def cell(dialect, nursery, autojump_clock):
 
 def _range_mm(a, b):
     return round(math.dist(TIERS[a], TIERS[b]) * 1000)
-
-
-def _store(cell, system_id, name, value, param_type="uint16"):
-    """The anchor stores ``value``, and the server has read it."""
-    set_fake_param(cell.devices[system_id], name, value, param_type)
-    raw, wire_type = cell.devices[system_id].params[name]
-    cached = cell.ext._protocol.devices[system_id]
-    cached.params[name], cached.param_types[name] = raw, wire_type
 
 
 async def test_a_fit_carries_the_recommended_initiators(cell, builder, hub):
@@ -110,7 +113,7 @@ async def test_a_new_b_clears_the_old_reference_first(cell, builder, hub):
         ]
 
 
-async def test_one_initiator_writes_the_tags_no_block_on_a_cell_that_has_one(
+async def test_one_initiator_on_a_cell_that_has_one_writes_its_block_again(
     cell, builder, hub
 ):
     await measure(cell, builder, hub)
@@ -126,7 +129,8 @@ async def test_one_initiator_writes_the_tags_no_block_on_a_cell_that_has_one(
     answer = await commit(cell, builder, hub)
 
     assert answer["result"] == "committed"
-    assert TAG not in writes
+    # every commit brings the tags to the cell's block, changed or not
+    assert writes[TAG] == [("UWB_BLOCK_MS", 20)]
     assert writes[A0][:3] == [
         ("UWB_INIT2_MAC", 0),
         ("UWB_BLOCK_MS", 20),
@@ -147,15 +151,26 @@ async def test_a_commit_brings_in_an_anchor_left_on_one_initiator(cell, builder,
     answer = await commit(cell, builder, hub)
 
     assert answer["result"] == "committed", answer["reason"]
-    # the tags run A0's block already
-    assert TAG not in writes
+    assert writes[TAG] == [("UWB_BLOCK_MS", 40)]
     assert writes[203][:2] == [("UWB_BLOCK_MS", 40), ("UWB_INIT2_MAC", 7)]
+
+
+async def test_a_commit_reads_a0s_b_when_its_reply_was_lost(cell, builder, hub):
+    await measure(cell, builder, hub)
+    forget(cell, A0, "UWB_INIT2_MAC")
+    writes = _record_writes(cell.ext)
+
+    answer = await commit(cell, builder, hub)
+
+    assert answer["result"] == "committed", answer["reason"]
+    assert "UWB_INIT2_MAC" in cell.devices[A0].read_requests
+    assert ("UWB_INIT2_MAC", 7) in writes[A0]
 
 
 async def test_a_commit_waits_for_a0s_parameters(cell, builder, hub):
     await measure(cell, builder, hub)
     # the parameter list has not completed: A0 may yet turn out to have B
-    del cell.ext._protocol.devices[A0].params["UWB_INIT2_MAC"]
+    mute(cell, A0, "UWB_INIT2_MAC")
     writes = _record_writes(cell.ext)
 
     answer = await commit(cell, builder, hub)
@@ -373,7 +388,10 @@ async def test_the_lock_warns_of_an_anchor_that_stores_another_b(cell, builder, 
     ] == [(203, "RTLS anchor A2 stores B as UWB_MAC 5, A0 7")]
 
 
-async def test_the_lock_warns_of_an_anchor_that_does_not_hear_b(cell, builder, hub):
+async def test_the_lock_warns_of_an_anchor_that_does_not_hear_b(
+    cell, builder, hub, monkeypatch
+):
+    monkeypatch.setattr(initiators, "_SDK_RDEV2", True)
     for system_id in TIERS:
         _store(cell, system_id, "UWB_INIT2_MAC", 7)
     _store(cell, 203, "UWB_REF2_MM", 5000, "uint32")
@@ -429,6 +447,7 @@ async def test_a_new_session_reads_the_block_and_b_again(cell):
     for system_id in TIERS:
         set_fake_param(cell.devices[system_id], "UWB_INIT2_MAC", 7, "uint16")
         set_fake_param(cell.devices[system_id], "UWB_BLOCK_MS", 24, "uint16")
+        set_fake_param(cell.devices[system_id], "UWB_REF2_MM", 2000, "uint32")
     # written past this server: its cache still has the old cell
     settings = cell.ext._inf_body(time.monotonic())["cellSettings"]
     assert (settings["blockMs"], settings["secondInitiator"]) == (20, None)
@@ -441,6 +460,8 @@ async def test_a_new_session_reads_the_block_and_b_again(cell):
         24,
         B,
     )
+    cached = cell.ext._protocol.devices[203].params["UWB_REF2_MM"]
+    assert int.from_bytes(cached, "little") == 2000
 
 
 @pytest.mark.parametrize("name", ["UWB_BLOCK_MS", "UWB_INIT2_MAC"])

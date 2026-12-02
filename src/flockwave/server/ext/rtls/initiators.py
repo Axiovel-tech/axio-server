@@ -5,18 +5,20 @@ The one module that knows the firmware contract (AxioStack
 0 of the table; B is ``UWB_INIT2_MAC`` on every anchor, 0 for none; each
 anchor stores its surveyed range to B as ``UWB_REF2_MM``. The block holds
 one round per initiator, so a cell with B runs twice the preset's block.
-A survey commit applies the choice: the tags' block first when it changes,
-then on the anchors the block and B in the order that keeps the rounds
-inside the block, then each anchor's reference to B.
+A survey commit applies the choice: every online tag's block first, then on
+the anchors the block and B in the order that keeps the rounds inside the
+block, then each anchor's reference to B.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
 import trio
+from rtlslink.protocol import STATS_OUTPUT_FIELDS
 
 from .anchor_sleep import lacks_param
 
@@ -30,12 +32,15 @@ __all__ = (
     "INIT2_PARAM",
     "InitiatorPlan",
     "REF2_PARAM",
+    "a0_rounds",
     "apply_initiators",
+    "cell_baseline",
     "cell_initiator2",
     "initiator2_support",
     "initiator_lock_warnings",
     "per_round",
     "plan_initiators",
+    "read_initiator_params",
     "rounds_of",
 )
 
@@ -49,6 +54,9 @@ _TYPES = {BLOCK_PARAM: "uint16", INIT2_PARAM: "uint16", REF2_PARAM: "uint32"}
 _RSTU_PER_MS = 1200
 #: the most rounds a tag listens to in a block (rtls-link-zephyr #458)
 _TAG_ROUNDS = 2
+#: whether the installed rtlslink passes an anchor's range check against B
+#: on: without it no anchor would seem to hear B
+_SDK_RDEV2 = "rdev2" in STATS_OUTPUT_FIELDS
 
 
 def _params(ext: "RtlsExtension", system_id: int) -> dict[str, Any]:
@@ -63,15 +71,26 @@ def rounds_of(params: Mapping[str, Any]) -> int:
     return 2 if int(params.get(INIT2_PARAM) or 0) else 1
 
 
-def round_block(ext: "RtlsExtension", anchors: Sequence["Anchor"]) -> Optional[int]:
-    """One round's block of the group's A0 as it runs now; None while it
-    is not read."""
+def a0_rounds(ext: "RtlsExtension", system_id: int) -> Optional[int]:
+    """How many initiators A0 names: 1 on firmware without B; None while its
+    B is not read."""
+    supported = initiator2_support(ext, system_id)
+    if supported is None:
+        return None
+    return rounds_of(_params(ext, system_id)) if supported else 1
+
+
+def cell_baseline(
+    ext: "RtlsExtension", anchors: Sequence["Anchor"]
+) -> Optional[tuple[int, int]]:
+    """The group's A0's block and its number of initiators, read together;
+    None while either is not read or A0 is not in the group."""
     a0 = next((a for a in anchors if not a.boot_responder), None)
     if a0 is None:
         return None
-    params = _params(ext, a0.system_id)
-    block = params.get(BLOCK_PARAM)
-    return None if block is None else int(block) // rounds_of(params)
+    block = _params(ext, a0.system_id).get(BLOCK_PARAM)
+    rounds = a0_rounds(ext, a0.system_id)
+    return None if block is None or rounds is None else (int(block), rounds)
 
 
 def per_round(params: Mapping[str, Any]) -> dict[str, Any]:
@@ -133,14 +152,66 @@ def cell_initiator2(
 class InitiatorPlan:
     """What a survey commit writes of the initiators."""
 
-    #: B's MAC, 0 for none
-    b_mac: int
-    #: the block every anchor gets
-    block_ms: int
-    #: whether the tags get it too: only when it changes A0's
-    tags: bool
+    #: B's MAC, 0 for none; None when the commit keeps the block and B
+    b_mac: Optional[int]
+    #: the block every tag and anchor gets; None with ``b_mac``
+    block_ms: Optional[int]
     #: each anchor's ``UWB_REF2_MM``
     references: dict[int, int] = field(default_factory=dict)
+
+
+def _cached(ext: "RtlsExtension", system_id: int, name: str) -> Optional[int]:
+    value = _params(ext, system_id).get(name)
+    return None if value is None else int(value or 0)
+
+
+def _may_hold_reference(ext: "RtlsExtension", system_id: int) -> bool:
+    """Whether an anchor may store a reference to B: a non-zero one, or one
+    not read yet on firmware that may have it."""
+    device = ext._require_protocol().devices.get(system_id)
+    if device is None:
+        return False
+    stored = _cached(ext, system_id, REF2_PARAM)
+    if stored is None:
+        return INIT2_PARAM in device.params and not lacks_param(device, REF2_PARAM)
+    return stored != 0
+
+
+def _table(ext: "RtlsExtension", system_id: int) -> Optional[list[int]]:
+    """An anchor's stored table, row by row; None while a row is not read."""
+    params = _params(ext, system_id)
+    rows = [
+        params.get(f"UWB_AN{i}_MAC")
+        for i in range(int(params.get("UWB_AN_COUNT") or 0))
+    ]
+    return None if not rows or None in rows else [int(mac) for mac in rows]
+
+
+def _table_refusal(
+    ext: "RtlsExtension", anchors: Sequence["Anchor"], a0: int, b_mac: int
+) -> Optional[str]:
+    """Why an anchor of the group would refuse B: the firmware takes only a
+    MAC that is in exactly one of rows 1..N-1 of its table. A row is named
+    by where A0's table has B."""
+    reference = _table(ext, a0) or []
+    expected = reference.index(b_mac) if b_mac in reference else None
+    for anchor in anchors:
+        rows = _table(ext, anchor.system_id)
+        if rows is None:
+            return f"{anchor.name}: its anchor table is not read yet"
+        hits = [i for i, mac in enumerate(rows) if mac == b_mac]
+        if len(hits) == 1 and hits[0] > 0:
+            continue
+        if hits and hits[0] == 0:
+            why = f"B (UWB_MAC {b_mac}) is row 0 of its table, the time reference"
+        elif hits:
+            why = f"B (UWB_MAC {b_mac}) is in rows {', '.join(map(str, hits))} of its table"
+        elif expected is not None and expected < len(rows):
+            why = f"row {expected} of its table is UWB_MAC {rows[expected]}, not B's {b_mac}"
+        else:
+            why = f"B (UWB_MAC {b_mac}) is in no row of its table"
+        return f"{anchor.name}: {why}"
+    return None
 
 
 def plan_initiators(
@@ -148,31 +219,46 @@ def plan_initiators(
     anchors: Sequence["Anchor"],
     b: Optional[int],
     measurements: Mapping[tuple[int, int], "DirectedRange"],
-    round_block: Optional[int] = None,
+    baseline: Optional[tuple[int, int]],
 ) -> tuple[Optional[InitiatorPlan], Optional[str]]:
     """The writes of a commit whose B is ``b`` (system ID, None for none),
-    or why they cannot be made. No plan when the anchors' firmware has no
-    B and none is chosen: the commit then writes the positions only.
-    ``round_block`` is one round's block as the cell ran it before the
-    survey: a commit that wrote A0's block but not its B leaves the two
-    disagreeing."""
+    or why they cannot be made. ``baseline`` is A0's block and number of
+    initiators as the cell ran them before the run's first commit: a commit
+    that wrote A0's block but not its B leaves the two disagreeing. The
+    block stays exact while the number of initiators does.
+
+    Without A0 in the group the commit keeps the block and B, and clears
+    the references to B it can no longer vouch for; without B on the
+    firmware it writes the positions only."""
     a0 = next((a for a in anchors if not a.boot_responder), None)
-    supported = None if a0 is None else initiator2_support(ext, a0.system_id)
-    if supported is False or a0 is None:
-        if b is None:
-            return None, None
-        return None, "The anchors' firmware has one initiator"
+    if a0 is None:
+        if b is not None:
+            return None, "A0, the time reference, is not in the survey"
+        stale = [a.system_id for a in anchors if _may_hold_reference(ext, a.system_id)]
+        return (
+            InitiatorPlan(None, None, dict.fromkeys(stale, 0)) if stale else None
+        ), None
+    supported = initiator2_support(ext, a0.system_id)
+    if supported is False:
+        return None, None if b is None else "The anchors' firmware has one initiator"
     if supported is None:
         return None, "A0's parameters are not read yet"
-    params = _params(ext, a0.system_id)
-    block = params.get(BLOCK_PARAM)
-    if block is None:
+    if baseline is None:
         return None, "A0's block is not read yet"
+    block, before = baseline
     rounds = 2 if b is not None else 1
-    if round_block is None:
-        round_block = int(block) // rounds_of(params)
-    target = round_block * rounds
+    if rounds != before and block % before:
+        return None, (
+            f"A0's block of {block} ms does not split into its {before} rounds; "
+            "apply a ranging rate in the cell settings first"
+        )
+    target = block if rounds == before else block // before * rounds
     by_id = {anchor.system_id: anchor for anchor in anchors}
+    b_mac = 0 if b is None else by_id[b].mac
+    if b_mac:
+        reason = _table_refusal(ext, anchors, a0.system_id, b_mac)
+        if reason is not None:
+            return None, reason
     references = {}
     for anchor in anchors:
         measured = None if b is None else measurements.get((b, anchor.system_id))
@@ -180,8 +266,7 @@ def plan_initiators(
         references[anchor.system_id] = (
             round(measured.range_m * 1000) if usable and measured else 0
         )
-    b_mac = 0 if b is None else by_id[b].mac
-    return InitiatorPlan(b_mac, target, target != int(block), references), None
+    return InitiatorPlan(b_mac, target, references), None
 
 
 async def _write(
@@ -216,17 +301,21 @@ async def _write_each(
 
 
 async def apply_initiators(
-    ext: "RtlsExtension", anchors: Sequence["Anchor"], plan: InitiatorPlan
-) -> tuple[dict[str, dict[str, Any]], set[int]]:
-    """Writes the plan: the tags' block when it changes, then on the anchors
-    the block and B in the order that keeps the rounds inside the block,
-    then the references to B. Returns the failed devices' ``results``
-    entries and the anchors that did not take every write. A tag that fails
-    stops the apply before any anchor is written."""
-    from .cell_settings import tag_ids
-
+    ext: "RtlsExtension",
+    anchors: Sequence["Anchor"],
+    plan: InitiatorPlan,
+    tags: Sequence[int],
+    stop: Callable[[], Optional[str]],
+) -> tuple[dict[str, dict[str, Any]], set[int], Optional[str]]:
+    """Writes the plan: the block to every one of ``tags``, then on the
+    anchors the block and B in the order that keeps the rounds inside the
+    block, then the references to B. Returns the failed devices' ``results``
+    entries, the anchors that did not take every write, and why the apply
+    stopped early: a tag that fails stops it before any anchor is written,
+    and so does ``stop`` naming a reason before a write."""
     results: dict[str, dict[str, Any]] = {}
     names = {anchor.system_id: anchor.name for anchor in anchors}
+    ids = [anchor.system_id for anchor in anchors]
     failed: set[int] = set()
 
     def fail(failures: Mapping[int, str]) -> None:
@@ -235,33 +324,59 @@ async def apply_initiators(
             results[str(system_id)] = {"written": "failed", "detail": f"{name}: {why}"}
             failed.add(system_id)
 
-    ids = [anchor.system_id for anchor in anchors]
-    if plan.tags:
-        tags = tag_ids(ext)
-        fail(
-            await _write_each(
-                ext, tags, BLOCK_PARAM, dict.fromkeys(tags, plan.block_ms)
-            )
-        )
-        if failed:
-            return results, set(ids)
-    # a reference to the old B would read as a moved anchor once the new B runs
-    stale = [
-        system_id
-        for system_id in ids
-        if int(_params(ext, system_id).get(INIT2_PARAM) or 0) != plan.b_mac
-        and int(_params(ext, system_id).get(REF2_PARAM) or 0) != 0
-    ]
-    fail(await _write_each(ext, stale, REF2_PARAM, dict.fromkeys(stale, 0)))
-    steps = [(BLOCK_PARAM, plan.block_ms), (INIT2_PARAM, plan.b_mac)]
-    if not plan.b_mac:
-        steps.reverse()
-    for name, value in steps:
-        live = [system_id for system_id in ids if system_id not in failed]
-        fail(await _write_each(ext, live, name, dict.fromkeys(live, value)))
-    live = [system_id for system_id in ids if system_id not in failed]
-    fail(await _write_each(ext, live, REF2_PARAM, plan.references))
-    return results, failed & set(ids)
+    def live() -> list[int]:
+        return [system_id for system_id in ids if system_id not in failed]
+
+    async def phase(name: str, values: Mapping[int, int]) -> Optional[str]:
+        """Writes ``values`` at once, unless ``stop`` names a reason first."""
+        reason = stop()
+        if reason is None:
+            fail(await _write_each(ext, list(values), name, values))
+        return reason
+
+    reason: Optional[str] = None
+    if plan.block_ms is not None and plan.b_mac is not None:
+        block, b_mac = plan.block_ms, plan.b_mac
+        reason = await phase(BLOCK_PARAM, dict.fromkeys(tags, block))
+        if reason is not None or failed:
+            return results, set(ids), reason
+        # a reference to the old B would read as a moved anchor once the new
+        # B runs: cleared wherever B may change, before B does
+        stale = [
+            system_id
+            for system_id in ids
+            if _cached(ext, system_id, INIT2_PARAM) != b_mac
+            and _may_hold_reference(ext, system_id)
+        ]
+        reason = await phase(REF2_PARAM, dict.fromkeys(stale, 0))
+        order = [(BLOCK_PARAM, block), (INIT2_PARAM, b_mac)]
+        for name, value in order if b_mac else order[::-1]:
+            reason = reason or await phase(name, dict.fromkeys(live(), value))
+    references = {i: v for i, v in plan.references.items() if i in live()}
+    reason = reason or await phase(REF2_PARAM, references)
+    return results, set(ids) if reason else failed & set(ids), reason
+
+
+async def read_initiator_params(
+    ext: "RtlsExtension", views: Sequence["AnchorView"], *, timeout: float = 1.0
+) -> None:
+    """Reads B and the reference to it of every online anchor that has them:
+    a write past this server changes neither the cell code nor the survey
+    ID, so the cache may be old."""
+    devices = ext._require_protocol().devices
+
+    async def read(system_id: int, name: str) -> None:
+        with suppress(KeyError, trio.TooSlowError):
+            await ext.get_param(system_id, name, timeout=timeout)
+
+    async with trio.open_nursery() as nursery:
+        for view in views:
+            device = devices.get(view["systemId"]) if view["online"] else None
+            if device is None or INIT2_PARAM not in device.params:
+                continue
+            for name in (INIT2_PARAM, REF2_PARAM):
+                if not lacks_param(device, name):
+                    nursery.start_soon(read, view["systemId"], name)
 
 
 def initiator_lock_warnings(
@@ -298,20 +413,22 @@ def initiator_lock_warnings(
             )
         )
     for view in views:
-        if not view["online"] or view is a0:
+        if not view["online"]:
             continue
         system_id, name, stats = view["systemId"], view["name"], view["stats"]
         params = _params(ext, system_id)
-        if INIT2_PARAM in params and int(params[INIT2_PARAM] or 0) != mac:
+        stored = params.get(INIT2_PARAM)
+        if view is not a0 and stored is not None and int(stored or 0) != mac:
             warnings.append(
                 _warning(
                     "b-differs",
                     system_id,
-                    f"{name} stores B as UWB_MAC {params[INIT2_PARAM]}, A0 {mac}",
+                    f"{name} stores B as UWB_MAC {stored}, A0 {mac}",
                 )
             )
         if (
-            stats
+            _SDK_RDEV2
+            and stats
             and stats.get("powerState") in (None, "operating")
             and int(params.get(REF2_PARAM) or 0)
             and stats.get("rangeDeviation2M") is None

@@ -408,15 +408,24 @@ class Choice:
     #: the rule's pick with A free, when its A is not A0
     free: Optional[Recommendation]
     b: Optional[int]
+    #: B differs from the recommendation
     overridden: bool = False
+    #: the operator chose B against the recommendation of the time: a new
+    #: fit keeps it
+    selected: bool = False
 
     @property
     def a(self) -> Optional[int]:
         return self.time_reference
 
-    def with_b(self, b: Optional[int]) -> Choice:
+    def with_b(self, b: Optional[int], *, selected: Optional[bool] = None) -> Choice:
+        """B as chosen; choosing the recommended one returns to the
+        recommendation unless ``selected`` says otherwise."""
         recommended = None if self.recommended is None else self.recommended.b
-        return replace(self, b=b, overridden=b != recommended)
+        overridden = b != recommended
+        if selected is None:
+            selected = overridden
+        return replace(self, b=b, overridden=overridden, selected=selected)
 
     def _member(self, system_id: Optional[int]) -> Optional[Member]:
         return next((m for m in self.members if m.system_id == system_id), None)

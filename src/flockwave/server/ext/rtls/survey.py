@@ -23,21 +23,27 @@ from __future__ import annotations
 import copy
 import random
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Optional
 
 import trio
 from rtlslink.survey import ROLE_RESPONDER, SurveyAnchor, hold_for, time_limit
 
-from .cell_settings import write_refusal
+from .cell_settings import read_roles, role_refusal, tag_ids, write_refusal
 from .initiators import (
+    BLOCK_PARAM,
+    INIT2_PARAM,
+    _params,
+    a0_rounds,
     apply_initiators,
+    cell_baseline,
     initiator2_support,
     plan_initiators,
-    round_block,
 )
 from .survey_commit import (
     CONFIRM_TIMEOUT,
+    SURVEY_AGAIN,
     CommitRefused,
     Plan,
     commit_refusal,
@@ -81,6 +87,7 @@ INCOMPLETE = "Not every anchor took the survey"
 STALE = "stale"
 CANCELLED = "cancelled"
 _INTERNAL_ERROR = "The survey stopped on an internal error"
+_READ_TIMEOUT = 2.0
 
 #: what an anchor reports of the session it runs: -1 (here None) while none
 _SESSION_STATS = ("cellConfig", "txGain", "surveyId")
@@ -115,9 +122,9 @@ class _Run:
     measurements: dict[tuple[int, int], DirectedRange] = field(default_factory=dict)
     step: int = 1
     fit: Optional[SurveyFit] = None
-    #: one round's block before the run's first commit, which every later
-    #: commit of the run keeps
-    round_block_ms: Optional[int] = None
+    #: A0's block and number of initiators before the run's first commit,
+    #: which every later commit of the run starts from
+    baseline: Optional[tuple[int, int]] = None
     #: the initiators recommended for the fit and as the operator chose them
     choice: Optional[Choice] = None
     #: the ``commit`` member of the state
@@ -125,9 +132,9 @@ class _Run:
     #: what the commit of this fit wrote, while an anchor has yet to take it
     plan: Optional[Plan] = None
     #: since the run started, an anchor newly reported ``moved``, and the
-    #: server lost an anchor
+    #: anchors the server lost
     moved_since: bool = False
-    lost: bool = False
+    lost: set[int] = field(default_factory=set)
     #: the anchors that booted again since the run started: the motion
     #: latch of such an anchor is new and says nothing of the time it was off
     rebooted: set[int] = field(default_factory=set)
@@ -276,9 +283,17 @@ class Survey:
         device = self._ext._require_protocol().devices.get(system_id)
         return stats.get("bootCount"), getattr(device, "stats_time_boot_ms", None)
 
+    def forget_plan(self) -> None:
+        """A cell apply wrote the block: a held commit, and the block the
+        run's commits start from, would write it back."""
+        run = self._run
+        if run is not None and (run.plan is not None or run.baseline is not None):
+            run.plan = run.baseline = None
+            self._notify()
+
     def on_lost(self, system_id: int) -> None:
         if self._run is not None and system_id in self._run.moved:
-            self._run.lost = True
+            self._run.lost.add(system_id)
 
     # ---- the actions ----
 
@@ -364,8 +379,8 @@ class Survey:
         run.frame, run.placement, run.fit = frame, placement, fit
         old, run.choice = run.choice, self._choice(run, fit)
         # a frame or placement moves the anchors rigidly: the operator's B holds
-        if old is not None and old.overridden and run.choice.supported:
-            run.choice = run.choice.with_b(old.b)
+        if old is not None and old.selected and run.choice.supported:
+            run.choice = run.choice.with_b(old.b, selected=True)
         run.commit = run.plan = self.reason = None
         self._notify()
         return "fitted", None
@@ -380,7 +395,9 @@ class Survey:
             return "refused", "A survey is running"
         if run is None or self.state != "ready" or run.choice is None:
             return "refused", "There is no fit to choose initiators for"
-        b, choice = body.get("b"), run.choice
+        if "b" not in body:
+            raise ValueError("Missing member: b")
+        b, choice = body["b"], run.choice
         if b is not None and (type(b) is not int or b not in run.ids):
             raise ValueError(f"Not an anchor of the survey: {b!r}")
         if choice.a is None:
@@ -412,40 +429,59 @@ class Survey:
             return "warnings", None
         held, self.state, self.reason = self.reason, "committing", None
         self._notify()
-        committed = False
+        reason: Optional[str] = None
+        failure: Optional[str] = INCOMPLETE
         try:
             try:
+                await self._read_before_plan(run)
+                baseline = run.baseline or cell_baseline(self._ext, run.anchors)
                 plan = await plan_commit(
                     self._ext, run.anchors, fit, run.measurements, run.plan
                 )
                 if run.plan is None:
-                    plan, reason = self._with_initiators(run, plan)
+                    plan, reason = self._with_initiators(run, plan, baseline)
                     if reason is not None:
                         raise CommitRefused(reason)
                 # the reads took time: what allowed the commit may be gone
-                reason = self._commit_refusal(run, fit)
+                reason = self._commit_refusal(run, fit) or role_refusal(self._ext)
             except CommitRefused as ex:
                 reason = str(ex)
             else:
                 if reason is None:
-                    run.plan = plan
-                    committed = await self._write_and_confirm(run, plan)
+                    run.baseline, run.plan = baseline, plan
+                    failure = await self._write_and_confirm(run, plan)
         finally:
-            self.state = "committed" if committed else "ready"
-            self.reason = None if committed else held if reason else INCOMPLETE
+            done = reason is None and failure is None
+            self.state = "committed" if done else "ready"
+            self.reason = held if reason else failure
         self._notify()
         if reason is not None:
             return "refused", reason
-        return ("committed", None) if committed else ("incomplete", INCOMPLETE)
+        return ("committed", None) if failure is None else ("incomplete", failure)
 
-    def _with_initiators(self, run: _Run, plan: Plan) -> tuple[Plan, Optional[str]]:
+    async def _read_before_plan(self, run: _Run) -> None:
+        """Reads what a plan needs and the cache may lack: every online
+        device's role, and A0's block and B."""
+        ext = self._ext
+        await read_roles(ext)
+        a0 = next((a.system_id for a in run.anchors if not a.boot_responder), None)
+        if a0 is None:
+            return
+        missing = [] if a0_rounds(ext, a0) is not None else [INIT2_PARAM]
+        if BLOCK_PARAM not in _params(ext, a0):
+            missing.append(BLOCK_PARAM)
+        for name in missing:
+            with suppress(KeyError, trio.TooSlowError):
+                await ext.get_param(a0, name, timeout=_READ_TIMEOUT)
+
+    def _with_initiators(
+        self, run: _Run, plan: Plan, baseline: Optional[tuple[int, int]]
+    ) -> tuple[Plan, Optional[str]]:
         """A new plan with the writes of the chosen initiators, kept with it
         so that a retry writes the same."""
         b = None if run.choice is None else run.choice.b
-        if run.round_block_ms is None:
-            run.round_block_ms = round_block(self._ext, run.anchors)
         initiators, reason = plan_initiators(
-            self._ext, run.anchors, b, run.measurements, run.round_block_ms
+            self._ext, run.anchors, b, run.measurements, baseline
         )
         return replace(plan, initiators=initiators), reason
 
@@ -477,32 +513,57 @@ class Survey:
             run.anchors,
             fit,
             moved=run.moved_since,
-            lost=run.lost,
+            lost=bool(run.lost),
             rebooted=[a.name for a in run.anchors if a.system_id in run.rebooted],
             retry=run.plan is not None,
         )
 
-    async def _write_and_confirm(self, run: _Run, plan: Plan) -> bool:
+    def _fit_gone(self, run: _Run, lost: set[int]) -> Optional[str]:
+        """Why the fit stopped describing the cell during a commit: an
+        anchor of the group restarted or moved, or the server lost one that
+        it had not lost when the commit began."""
+        rebooted = [a.name for a in run.anchors if a.system_id in run.rebooted]
+        if rebooted:
+            return f"{rebooted[0]} restarted since it was surveyed; survey again"
+        return SURVEY_AGAIN if run.moved_since or run.lost - lost else None
+
+    async def _write_and_confirm(self, run: _Run, plan: Plan) -> Optional[str]:
         """Applies the plan's initiators, writes every anchor that took them
-        its position and waits until each reports the new survey ID; whether
-        every anchor did all. The ID is the one an anchor reports, never the
-        -1 of a restart, which a simulated anchor does not show."""
+        its position and waits until each reports the new survey ID; why not
+        every anchor did all, None when each did. The ID is the one an
+        anchor reports, never the -1 of a restart, which a simulated anchor
+        does not show. The fit is checked again before each write and at the
+        end: once it no longer describes the cell, nothing more is written,
+        the held plan is dropped and the answer asks for a new survey."""
         ext, survey_id = self._ext, plan.survey_id
+        lost = set(run.lost)
+
+        def gone() -> Optional[str]:
+            return self._fit_gone(run, lost)
+
         running: list[int] = []
         commit = run.commit = {"surveyId": survey_id, "results": {}, "running": running}
         self._notify()
         results: dict[str, dict[str, Any]] = {}
         behind: set[int] = set()
+        stopped: Optional[str] = None
         if plan.initiators is not None:
-            results, behind = await apply_initiators(ext, run.anchors, plan.initiators)
+            results, behind, stopped = await apply_initiators(
+                ext, run.anchors, plan.initiators, tag_ids(ext), gone
+            )
             commit["results"] = dict(results)
             self._notify()
-        writing = [anchor for anchor in run.anchors if anchor.system_id not in behind]
-        results |= await write_locations(ext, writing, plan.values)
+        stopped = stopped or gone()
+        if stopped is None:
+            writing = [a for a in run.anchors if a.system_id not in behind]
+            results |= await write_locations(ext, writing, plan.values)
         for anchor in run.anchors:
             results.setdefault(
                 str(anchor.system_id),
-                {"written": "failed", "detail": "Not every tag took the new block"},
+                {
+                    "written": "failed",
+                    "detail": stopped or "Not every tag took the new block",
+                },
             )
         commit["results"] = results
         self._notify()
@@ -511,16 +572,21 @@ class Survey:
             for anchor in run.anchors
             if results[str(anchor.system_id)]["written"] == "changed"
         }
-        with trio.move_on_after(CONFIRM_TIMEOUT):
-            while True:
-                reporting = running_ids(ext, run.anchors, survey_id)
-                if reporting != running:
-                    running = commit["running"] = reporting
-                    self._notify()
-                if written <= set(running):
-                    break
-                await self._changed.wait()
-        return written == set(run.ids) == set(running)
+        if stopped is None:
+            with trio.move_on_after(CONFIRM_TIMEOUT):
+                while True:
+                    reporting = running_ids(ext, run.anchors, survey_id)
+                    if reporting != running:
+                        running = commit["running"] = reporting
+                        self._notify()
+                    if written <= set(running) or gone():
+                        break
+                    await self._changed.wait()
+            stopped = gone()
+        if stopped is not None:
+            run.plan = None
+            return stopped
+        return None if written == set(run.ids) == set(running) else INCOMPLETE
 
     # ---- the run ----
 

@@ -276,6 +276,40 @@ async def survey_cell(dialect, nursery, positions=FLAT, params=None):
     return cell
 
 
+def store(cell, system_id, name, value, param_type="uint16"):
+    """The anchor stores ``value``, and the server has read it."""
+    set_fake_param(cell.devices[system_id], name, value, param_type)
+    raw, wire_type = cell.devices[system_id].params[name]
+    cached = cell.ext._protocol.devices[system_id]
+    cached.params[name], cached.param_types[name] = raw, wire_type
+
+
+def forget(cell, system_id, name):
+    """The server's cache lacks the anchor's ``name``, as after a lost reply."""
+    del cell.ext._protocol.devices[system_id].params[name]
+
+
+def mute(cell, system_id, name):
+    """The server's cache lacks the anchor's ``name`` and the anchor answers
+    no read of it, as when its replies are lost."""
+    forget(cell, system_id, name)
+    device, parser = cell.devices[system_id], cell.dialect.MAVLink(None)
+    handle = device.handle
+
+    def muted(data):
+        message = (parser.parse_buffer(data) or [None])[0]
+        if (
+            message is not None
+            and message.get_type() == "PARAM_EXT_REQUEST_READ"
+            and message.param_id == name
+        ):
+            return []
+        return handle(data)
+
+    device.handle = muted
+    return lambda: setattr(device, "handle", handle)
+
+
 async def request(cell, builder, hub, action=None, **body):
     """The body of the answer to an X-RTLS-SURVEY request. A commit names
     the revision the server holds, as a client that shows the last status
