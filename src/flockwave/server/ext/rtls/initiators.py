@@ -221,6 +221,14 @@ async def apply_initiators(
         )
         if failed:
             return results, set(ids)
+    # a reference to the old B would read as a moved anchor once the new B runs
+    stale = [
+        system_id
+        for system_id in ids
+        if int(_params(ext, system_id).get(INIT2_PARAM) or 0) != plan.b_mac
+        and int(_params(ext, system_id).get(REF2_PARAM) or 0) != 0
+    ]
+    fail(await _write_each(ext, stale, REF2_PARAM, dict.fromkeys(stale, 0)))
     steps = [(INIT2_PARAM, plan.b_mac)]
     if plan.block_ms is not None:
         block_step = (BLOCK_PARAM, plan.block_ms)

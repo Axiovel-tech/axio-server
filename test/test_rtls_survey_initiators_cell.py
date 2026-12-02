@@ -87,6 +87,24 @@ async def test_the_commit_applies_b_tags_first_then_the_anchors(cell, builder, h
     assert answer["survey"]["initiators"]["b"] == B
 
 
+async def test_a_new_b_clears_the_old_reference_first(cell, builder, hub):
+    old_b = 203
+    for system_id in TIERS:
+        _store(cell, system_id, "UWB_INIT2_MAC", 3)
+        _store(cell, system_id, "UWB_BLOCK_MS", 40)
+        reference = 0 if system_id == old_b else 5000
+        _store(cell, system_id, "UWB_REF2_MM", reference, "uint32")
+    await measure(cell, builder, hub)
+    writes = _record_writes(cell.ext)
+
+    answer = await commit(cell, builder, hub)
+
+    assert answer["result"] == "committed", answer["reason"]
+    assert writes[old_b][0] == ("UWB_INIT2_MAC", 7)
+    for system_id in set(TIERS) - {old_b}:
+        assert writes[system_id][:2] == [("UWB_REF2_MM", 0), ("UWB_INIT2_MAC", 7)]
+
+
 async def test_one_initiator_writes_no_block_on_a_cell_that_has_one(cell, builder, hub):
     await measure(cell, builder, hub)
     answer = await request(cell, builder, hub, "initiators", b=None)
