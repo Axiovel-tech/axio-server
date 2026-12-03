@@ -595,11 +595,11 @@ class MAVLinkNetwork:
         refuse_start: Callable[[str], None],
         find_uav: Callable[[str], object | None],
     ) -> None:
-        """Lets the network cancel a scheduled start that a drone of the show
-        is not ready for, before the drones commit to it.
+        """Lets the network warn the operator about the drones of the show that
+        are not ready for a scheduled start, before the drones commit to it.
 
         Args:
-            refuse_start: cancels the scheduled start for the given reason
+            refuse_start: warns the operator, naming the drones and why
             find_uav: returns the UAV with the given ID from any network or
                 driver, ``None`` if the server does not know it
         """

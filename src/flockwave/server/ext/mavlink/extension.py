@@ -239,15 +239,15 @@ class MAVLinkDronesExtension(UAVExtension[MAVLinkDriver]):
         show = app.import_api("show", ShowExtensionAPI)
         schedule.is_locked = lambda: show.is_start_locked()
 
-        # A show starts only if every drone of it is ready before the drones
-        # commit to the start
+        # Warn (never cancel) when a drone of the show is not ready before the
+        # drones commit to the start
         registry = app.object_registry
 
         def find_uav(uav_id: str) -> object | None:
             return registry.find_by_id(uav_id) if uav_id in registry else None
 
         for network in networks.values():
-            network.use_start_gate(show.cancel_start, find_uav)
+            network.use_start_gate(show.warn_start_not_ready, find_uav)
 
         # Create self._uavs only here and not in the constructor; this is to
         # ensure that we cannot accidentally register a UAV when the extension

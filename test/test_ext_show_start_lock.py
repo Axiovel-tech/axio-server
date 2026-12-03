@@ -70,7 +70,7 @@ def test_start_moves_are_accepted_before_the_point_of_no_return_and_after_the_en
     extension._schedule_start(time() + 60)
 
 
-def test_the_server_cancels_a_start_as_a_client_would_and_tells_the_clients():
+def test_a_show_drone_that_is_not_ready_only_warns_the_operator_once():
     import logging
 
     from flockwave.server.model.log import Severity
@@ -80,37 +80,24 @@ def test_the_server_cancels_a_start_as_a_client_would_and_tells_the_clients():
     extension._config.update_from_json(
         {"start": {"authorized": True, "authorizationScope": "live"}}
     )
-    messages, notifications, signals = [], [], []
+    messages = []
     extension.log = logging.getLogger("test_ext_show_start_lock")
     extension.app = SimpleNamespace(  # type: ignore[assignment]
         request_to_send_SYS_MSG_message=lambda message, severity: messages.append(
             (message, severity)
         ),
-        import_api=lambda name: SimpleNamespace(
-            get=lambda signal: SimpleNamespace(
-                send=lambda sender, config: signals.append((signal, config))
-            )
-        ),
-        message_hub=SimpleNamespace(
-            create_notification=lambda body: body,
-            enqueue_broadcast_message=notifications.append,
-        ),
-    )
-    extension._config.updated.connect(
-        extension._on_config_updated, sender=extension._config
     )
 
-    extension._cancel_start("drone 3 is not connected")
+    extension._warn_start_not_ready("3: it is not connected")
+    extension._warn_start_not_ready("3: it is not connected")
 
     config = extension._config
-    assert config.start_time_on_clock is None
-    assert not config.authorized_to_start
-    assert config.authorization_scope.value == "none"
-    assert messages == [("Start cancelled: drone 3 is not connected", Severity.ERROR)]
-    [(signal, sent)] = signals
-    assert signal == "show:config_updated"
-    assert sent.start_time_on_clock is None
-    [notification] = notifications
-    assert notification["type"] == "X-SHOW-CFG"
-    assert notification["configuration"]["start"]["time"] is None
-    assert notification["configuration"]["start"]["authorized"] is False
+    assert config.start_time_on_clock is not None
+    assert config.authorized_to_start
+    assert config.authorization_scope.value == "live"
+    assert messages == [
+        ("Not every drone of the show is ready: 3: it is not connected", Severity.WARNING)
+    ]
+
+    extension._warn_start_not_ready("4: the server does not know it")
+    assert len(messages) == 2

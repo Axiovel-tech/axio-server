@@ -73,8 +73,9 @@ tag's bridge hands them to ArduPilot. Each drone acknowledges a broadcast
 command; the server waits for the acknowledgments and sends the command
 again to each drone that stayed silent, on its own address, as in selection
 mode. The start configuration and schedule go only by broadcast: a drone
-that misses them shows as not ready, and the start is cancelled at T-15 s,
-before the drones commit to it, unless every drone of the show is ready.
+that misses them shows as not ready. At T-15 s, before the drones commit
+to the start, the server warns the operator, naming each drone of the show
+that is not ready; it never cancels the start, that stays the operator's call.
 
 So the network has to carry broadcast, at the bench and at every venue:
 

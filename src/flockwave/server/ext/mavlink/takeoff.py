@@ -126,9 +126,9 @@ class MAVLinkScheduledTakeoffManager(ScheduledTakeoffManager["MAVLinkUAV"]):
 
     def check_start_agreement(self, config: TakeoffConfiguration, lead: float) -> None:
         """Warns about each drone whose start differs from the server's and,
-        before the drones commit to the start, cancels it unless every drone
-        of the show is ready: a drone that is not would stay on its pad while
-        the others take off around it.
+        before the drones commit to the start, warns once more, naming every
+        drone of the show that is not ready. It never cancels the start: that
+        is the operator's decision.
         """
         schedule = self._schedule
         now = time()
@@ -146,10 +146,7 @@ class MAVLinkScheduledTakeoffManager(ScheduledTakeoffManager["MAVLinkUAV"]):
         if lead > DRONE_COMMIT_LEAD and self.refuse_start is not None:
             not_ready = self._show_drones_not_ready(problems)
             if not_ready:
-                self.refuse_start(
-                    f"not every drone of the show is ready at T-{lead:.0f} s: "
-                    + _format_not_ready(not_ready)
-                )
+                self.refuse_start(_format_not_ready(not_ready))
 
     def _start_problem(
         self,
@@ -273,7 +270,7 @@ it at the next broadcast."""
 
 NOT_READY_LISTED = 5
 """Number of drones that are not ready for the start that are named one by one
-when the start is cancelled."""
+in the not-ready warning."""
 
 
 def _format_not_ready(not_ready: list[tuple[str, str]]) -> str:

@@ -64,11 +64,11 @@ class DroneShowExtension(Extension):
         self._show_tasks = None
 
         self._config = DroneShowConfiguration()
+        self._last_not_ready_warning: tuple[object, str] | None = None
         self._lights = LightConfiguration()
 
     def exports(self) -> dict[str, Any]:
         return {
-            "cancel_start": self._cancel_start,
             "get_clock": self._get_clock,
             "get_configuration": self._get_configuration,
             "get_last_uploaded_show_metadata": self._get_last_uploaded_show_metadata,
@@ -76,6 +76,7 @@ class DroneShowExtension(Extension):
             "get_point_of_no_return_seconds": self._get_point_of_no_return_seconds,
             "is_start_locked": self._is_start_locked,
             "schedule_start": self._schedule_start,
+            "warn_start_not_ready": self._warn_start_not_ready,
         }
 
     def handle_SHOW_CFG(self, message, sender, hub):
@@ -244,29 +245,24 @@ class DroneShowExtension(Extension):
         ):
             self.app.request_to_send_SYS_MSG_message(message, severity=Severity.WARNING)
 
-    def _cancel_start(self, reason: str) -> None:
-        """Cancels the scheduled start and revokes the authorization through
-        the regular configuration-update path, exactly as if a client had
-        cleared them (all change signals fire, so the drones stand down, and
-        the clients learn the new settings), and tells the operator why.
+    def _warn_start_not_ready(self, reason: str) -> None:
+        """Warns the operator that not every drone of the show is ready for the
+        scheduled start. The start time and the authorization stay as they are:
+        cancelling is the operator's decision (a drone may be left out on
+        purpose, and a short network starvation is not a reason to abort).
+        The same reason is reported once per scheduled start.
 
         Args:
-            reason: why the start is cancelled, for the operator
+            reason: which drones are not ready and why, for the operator
         """
-        self._config.update_from_json(
-            {
-                "start": {
-                    "time": None,
-                    "authorized": False,
-                    "authorizationScope": AuthorizationScope.NONE.value,
-                }
-            }
-        )
-        self.log.error(f"Start cancelled: {reason}")
+        key = (self._config.start_time_on_clock, reason)
+        if key == getattr(self, "_last_not_ready_warning", None):
+            return
+        self._last_not_ready_warning = key
+        message = f"Not every drone of the show is ready: {reason}"
+        self.log.warning(message)
         if self.app is not None:
-            self.app.request_to_send_SYS_MSG_message(
-                f"Start cancelled: {reason}", severity=Severity.ERROR
-            )
+            self.app.request_to_send_SYS_MSG_message(message, severity=Severity.WARNING)
 
     def _get_clock(self) -> ShowClock | None:
         """Returns a reference to the show clock."""

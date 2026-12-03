@@ -131,7 +131,7 @@ def test_start_agreement_after_the_drones_commit(caplog):
     assert len(offsets) == 4
 
 
-def test_the_start_is_cancelled_unless_every_drone_of_the_show_is_ready():
+def test_the_operator_is_warned_unless_every_drone_of_the_show_is_ready():
     ready = make_uav(None, 0, echo=make_echo(5), id="1")
     stale = make_uav(None, 0, echo=make_echo(5, age=4), id="2")
     offline = make_uav(None, 0, id="3", connected=False)
@@ -145,7 +145,6 @@ def test_the_start_is_cancelled_unless_every_drone_of_the_show_is_ready():
         network_uavs=[ready, stale, offline, spare],
         elsewhere={"5"},
     )
-    assert reason.startswith("not every drone of the show is ready at T-15 s: ")
     assert "2: its show schedule echo is 4 s old" in reason
     assert "3: it is not connected" in reason
     assert "4: the server does not know it" in reason
