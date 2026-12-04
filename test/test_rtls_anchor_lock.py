@@ -267,7 +267,8 @@ async def test_the_lock_stat_arrives_through_the_sdk(dialect):
 
 
 async def test_a_board_without_a_power_path_locks(dialect, builder, hub):
-    # such a board reports only pwrst 5 (operating); that is enough
+    # such a board reports only pwrst 5 (operating); that is enough, once the
+    # operator acknowledges that the time reference's power is not known
     ext, devices = await _cell(dialect, anchors=((201, 2, 1),))
     anchor = devices[201]
     stats = (("pwrst", 5.0), ("cellcfg", CODE_50), ("txgain", 47.0), ("sid", 1.0))
@@ -277,6 +278,9 @@ async def test_a_board_without_a_power_path_locks(dialect, builder, hub):
         )
 
     body = await _lock(ext, builder, hub)
+    assert [w["code"] for w in body["warnings"]] == ["time-ref-on-battery"]
+
+    body = await _lock(ext, builder, hub, acknowledgeWarnings=True)
 
     assert (body["result"], body["reason"]) == ("locked", None)
     assert _lock_param(anchor) == 1

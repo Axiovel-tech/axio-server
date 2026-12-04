@@ -84,6 +84,10 @@ def _anchor(dialect, system_id, role=3, mac=9):
 
 HEALTHY_A0 = {
     "pwrst": 5.0,
+    # on PoE with a pack behind it: A0, the time reference, raises no
+    # initiator warning
+    "pwrin": 5.0,
+    "vbat": 4.1,
     "boots": 3.0,
     "moved": 0.0,
     "uwbst": 1.0,

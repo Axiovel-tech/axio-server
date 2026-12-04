@@ -27,6 +27,9 @@ from rtlslink.cell_settings import RATE_PRESETS, TX_GAIN_PARAM, rate_hz, tx_gain
 
 from flockwave.server.ext.show.extension import authorizes_flight
 
+from .initiators import BLOCK_PARAM as _BLOCK_PARAM
+from .initiators import INIT2_PARAM, a0_rounds, cell_initiator2, per_round
+
 if TYPE_CHECKING:
     from .extension import RtlsExtension
 
@@ -35,10 +38,12 @@ __all__ = (
     "cell_view",
     "cell_warnings",
     "handle_cell_request",
+    "read_roles",
+    "role_refusal",
+    "tag_ids",
     "write_refusal",
 )
 
-_BLOCK_PARAM = "UWB_BLOCK_MS"
 _PARAM_TYPES = {_BLOCK_PARAM: "uint16", TX_GAIN_PARAM: "uint8"}
 _READ_TIMEOUT = 2.0
 
@@ -110,20 +115,53 @@ def _state(member: _Member, reference: Optional[_Member]) -> _State:
     return "ok", None
 
 
+def tag_ids(ext: "RtlsExtension") -> list[int]:
+    """The online devices whose own role says they are tags."""
+    return [m.system_id for m in _members(ext) if m.role == "tag"]
+
+
+def role_refusal(ext: "RtlsExtension") -> Optional[str]:
+    """Why nothing may be written while an online device's role is not
+    read: a write meant for tags or anchors could reach the other."""
+    unknown = [m.name for m in _members(ext) if m.role is None]
+    return f"{', '.join(unknown)}: role not read yet" if unknown else None
+
+
+async def _read(ext: "RtlsExtension", system_id: int, name: str) -> None:
+    with suppress(KeyError, trio.TooSlowError):
+        await ext.get_param(system_id, name, timeout=_READ_TIMEOUT)
+
+
+async def read_roles(ext: "RtlsExtension") -> None:
+    """Reads the role of every online device that has none cached."""
+    async with trio.open_nursery() as nursery:
+        for member in _members(ext):
+            if member.role is None:
+                nursery.start_soon(_read, ext, member.system_id, "UWB_ROLE")
+
+
 def cell_view(ext: "RtlsExtension") -> tuple[dict[str, Any], dict[int, _State]]:
     """The ``cellSettings`` summary (A0's rate and block from its parameters,
-    the TX level it runs, its system id, the system ids not ``ok``) and every
-    online device's state by system id, from one snapshot."""
+    the TX level it runs, its system id and the second initiator's, the
+    system ids not ``ok``) and every online device's state by system id,
+    from one snapshot."""
+    from .anchor_lock import anchor_views
+
     members = _members(ext)
     reference = _reference(members)
     states = {m.system_id: _state(m, reference) for m in members}
     params = reference.params if reference is not None else {}
     block = params.get(_BLOCK_PARAM)
+    mac, second = cell_initiator2(ext, anchor_views(ext)) if reference else (0, None)
+    rounds = None if reference is None else a0_rounds(ext, reference.system_id)
     summary = {
-        "rateHz": rate_hz(params),
+        "rateHz": rate_hz(per_round(params)),
         "blockMs": None if block is None else int(block),
         "txGain": reference.running_tx if reference is not None else None,
         "reference": reference.system_id if reference is not None else None,
+        "secondInitiator": None if second is None else second["systemId"],
+        # 0 for none; null while A0's is not read
+        "secondInitiatorMac": None if rounds is None else mac,
         **{
             key: [sid for sid, (state, _) in states.items() if state == key]
             for key in ("differ", "unknown")
@@ -219,8 +257,7 @@ def _refusal(ext: "RtlsExtension", members: list[_Member]) -> Optional[str]:
     if _reference(members) is None:
         a0_online = any(m.role == "anchor-initiator" for m in members)
         return "A0 is not ranging" if a0_online else "A0 is offline"
-    unknown = [m.name for m in members if m.role is None]
-    return f"{', '.join(unknown)}: role not read yet" if unknown else None
+    return role_refusal(ext)
 
 
 async def _write(
@@ -270,22 +307,20 @@ async def _apply(
 ) -> tuple[str, Optional[str], dict[str, dict[str, Any]]]:
     """One apply; ``(result, reason, results)``."""
 
-    async def read(system_id: int, name: str) -> None:
-        with suppress(KeyError, trio.TooSlowError):
-            await ext.get_param(system_id, name, timeout=_READ_TIMEOUT)
-
     async def prepare(member: _Member) -> None:
         """Reads the role if it is missing, then A0's block if the request
-        leaves the rate out and it is not cached."""
+        leaves the rate out and it is not cached, and its B."""
         if member.role is None:
-            await read(member.system_id, "UWB_ROLE")
+            await _read(ext, member.system_id, "UWB_ROLE")
             member = next(
                 (m for m in _members(ext) if m.system_id == member.system_id), member
             )
-        if member.role == "anchor-initiator" and not (
-            _BLOCK_PARAM in named or _BLOCK_PARAM in member.params
-        ):
-            await read(member.system_id, _BLOCK_PARAM)
+        if member.role != "anchor-initiator":
+            return
+        if not (_BLOCK_PARAM in named or _BLOCK_PARAM in member.params):
+            await _read(ext, member.system_id, _BLOCK_PARAM)
+        if a0_rounds(ext, member.system_id) is None:
+            await _read(ext, member.system_id, INIT2_PARAM)
 
     async with trio.open_nursery() as nursery:
         for member in _members(ext):
@@ -296,12 +331,17 @@ async def _apply(
         return "refused", reason, {}
     reference = _reference(members)
     assert reference is not None and reference.running_tx is not None
-    # what the request leaves out is A0's
-    block = named.get(_BLOCK_PARAM, reference.params.get(_BLOCK_PARAM))
-    if block is None:
+    # what the request leaves out is A0's; a preset names one round's block
+    rounds = a0_rounds(ext, reference.system_id)
+    block = reference.params.get(_BLOCK_PARAM)
+    if _BLOCK_PARAM in named and rounds is not None:
+        block = named[_BLOCK_PARAM] * rounds
+    if block is None or rounds is None:
         return "refused", "A0's settings not read yet", {}
     tx = named.get(TX_GAIN_PARAM, reference.running_tx)
     target = {_BLOCK_PARAM: int(block), TX_GAIN_PARAM: tx}
+    # a held survey commit would write its own block over this one
+    ext._survey.forget_plan()
     results, ok = await _write_all(ext, [m for m in members if not m.anchor], target)
     if not ok:
         reason = "Not every tag took the change; no anchor was written"

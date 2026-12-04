@@ -245,9 +245,14 @@ class SurveyCell:
         return [device._param_ack(LOC_PARAM, value.encode(), PARAM_TYPE_CUSTOM, 0)]
 
 
-async def survey_cell(dialect, nursery, positions=FLAT):
+#: the parameters of an anchor image that takes a second initiator
+DUAL_PARAMS = {"UWB_INIT2_MAC": (0, "uint16"), "UWB_REF2_MM": (0, "uint32")}
+
+
+async def survey_cell(dialect, nursery, positions=FLAT, params=None):
     """An extension with the anchors of ``positions`` discovered, healthy and
-    storing one cell in this order, its survey runs started in ``nursery``."""
+    storing one cell in this order, its survey runs started in ``nursery``;
+    every anchor also has the ``params`` given as name -> (value, type)."""
     anchors = tuple(
         (system_id, 2 if index == 0 else 3, index + 1)
         for index, system_id in enumerate(positions)
@@ -261,12 +266,48 @@ async def survey_cell(dialect, nursery, positions=FLAT):
                 set_fake_param(device, f"UWB_AN{index}_MAC", index + 1, "uint16")
             set_fake_param(device, LOC_PARAM, "", "custom")
             set_fake_param(device, STEP_PARAM, "", "custom")
+            for name, (value, param_type) in (params or {}).items():
+                set_fake_param(device, name, value, param_type)
 
     ext, devices = await _cell(dialect, anchors=anchors, prepare=prepare)
     ext._nursery = nursery
     cell = SurveyCell(ext, devices, dialect, positions, nursery)
     await cell.report()
     return cell
+
+
+def store(cell, system_id, name, value, param_type="uint16"):
+    """The anchor stores ``value``, and the server has read it."""
+    set_fake_param(cell.devices[system_id], name, value, param_type)
+    raw, wire_type = cell.devices[system_id].params[name]
+    cached = cell.ext._protocol.devices[system_id]
+    cached.params[name], cached.param_types[name] = raw, wire_type
+
+
+def forget(cell, system_id, name):
+    """The server's cache lacks the anchor's ``name``, as after a lost reply."""
+    del cell.ext._protocol.devices[system_id].params[name]
+
+
+def mute(cell, system_id, name):
+    """The server's cache lacks the anchor's ``name`` and the anchor answers
+    no read of it, as when its replies are lost."""
+    forget(cell, system_id, name)
+    device, parser = cell.devices[system_id], cell.dialect.MAVLink(None)
+    handle = device.handle
+
+    def muted(data):
+        message = (parser.parse_buffer(data) or [None])[0]
+        if (
+            message is not None
+            and message.get_type() == "PARAM_EXT_REQUEST_READ"
+            and message.param_id == name
+        ):
+            return []
+        return handle(data)
+
+    device.handle = muted
+    return lambda: setattr(device, "handle", handle)
 
 
 async def request(cell, builder, hub, action=None, **body):

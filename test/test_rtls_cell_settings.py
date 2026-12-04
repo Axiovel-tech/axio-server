@@ -75,6 +75,8 @@ async def test_a_converged_cell_reads_ok(dialect):
         "blockMs": 20,
         "txGain": 47,
         "reference": 201,
+        "secondInitiator": None,
+        "secondInitiatorMac": 0,
         "differ": [],
         "unknown": [],
     }
@@ -434,9 +436,13 @@ async def test_a_left_out_rate_needs_a0s_block(dialect, builder, hub, autojump_c
     )
     assert _param(devices[202], "UWB_TX_GAIN") == 47
 
-    # a request that names the rate needs no read
+    # a rate names one round's block: how many A0 runs is not known either,
+    # as its incomplete dump cannot show that it has no second initiator
     body = await _request(ext, builder, hub, rateHz=83)
-    assert body["result"] == "applied"
+    assert (body["result"], body["reason"]) == (
+        "refused",
+        "A0's settings not read yet",
+    )
 
 
 async def test_a0s_role_and_block_lost_are_both_read(

@@ -43,10 +43,10 @@ __all__ = (
     "survey_warnings",
 )
 
-#: an anchor warns while the range to its stored initiator is farther than
-#: this from the one its survey measured, metres, either sign. The firmware's
-#: own bound (rtls-link-zephyr ``docs/reference/anchor-health.md``, "Range
-#: check"), which its ring shows.
+#: an anchor warns while the range to its stored initiator, or to the cell's
+#: second initiator, is farther than this from the one its survey measured,
+#: metres, either sign. The firmware's own bound (rtls-link-zephyr
+#: ``docs/reference/anchor-health.md``, "Range check"), which its ring shows.
 RANGE_DEVIATION_WARNING_M = 0.08
 
 #: a tag's live initiator ranges farther than this from the distances between
@@ -115,11 +115,28 @@ class _Anchor:
     planar: bool
     range_deviation_m: Optional[float]
     moved: bool
+    #: against the second initiator
+    range_deviation2_m: Optional[float] = None
+
+    @property
+    def deviations(self) -> list[tuple[str, float]]:
+        """``(initiator, deviation)`` of each range check that warns."""
+        return [
+            (initiator, deviation)
+            for initiator, deviation in (
+                ("its initiator", self.range_deviation_m),
+                ("the second initiator", self.range_deviation2_m),
+            )
+            if deviation is not None and _deviates(deviation)
+        ]
 
     @property
     def deviates(self) -> bool:
-        deviation = self.range_deviation_m
-        return deviation is not None and abs(deviation) > RANGE_DEVIATION_WARNING_M
+        return bool(self.deviations)
+
+
+def _deviates(deviation: Optional[float]) -> bool:
+    return deviation is not None and abs(deviation) > RANGE_DEVIATION_WARNING_M
 
 
 @dataclass(frozen=True)
@@ -159,6 +176,7 @@ def _anchors(ext: "RtlsExtension", views: Sequence["AnchorView"]) -> list[_Ancho
                 stored is not None and stored.location.planar,
                 stats.get("rangeDeviationM"),
                 bool(stats.get("moved")),
+                stats.get("rangeDeviation2M"),
             )
         )
     return anchors
@@ -167,12 +185,12 @@ def _anchors(ext: "RtlsExtension", views: Sequence["AnchorView"]) -> list[_Ancho
 def survey_inputs(stats: Mapping[str, Any]) -> tuple[Any, ...]:
     """What of a device's stats the ``survey`` member of X-RTLS-INF is made
     from: it is pushed when this changes."""
-    deviation = stats.get("rangeDeviationM")
     table = stats.get("anchorTable")
     return (
         stats.get("surveyId"),
         stats.get("cellConfig") is None,
-        deviation is not None and abs(deviation) > RANGE_DEVIATION_WARNING_M,
+        _deviates(stats.get("rangeDeviationM"))
+        or _deviates(stats.get("rangeDeviation2M")),
         stats.get("anchorsExcluded"),
         table and [entry for entry in table if entry["state"] != IN_USE],
         stats.get("sleeping"),
@@ -243,12 +261,13 @@ def _off_survey(anchor: _Anchor, cell: Optional[int]) -> Optional[str]:
 
 
 def _deviation(anchor: _Anchor) -> str:
-    deviation = anchor.range_deviation_m or 0.0
-    where = "closer to" if deviation < 0 else "farther from"
-    return (
-        f"{anchor.name} is {abs(deviation) * 100:.0f} cm {where} its initiator "
-        "than when surveyed"
-    )
+    texts = []
+    for initiator, deviation in anchor.deviations:
+        where = "closer to" if deviation < 0 else "farther from"
+        texts.append(
+            f"{abs(deviation) * 100:.0f} cm {where} {initiator} than when surveyed"
+        )
+    return f"{anchor.name} is " + " and ".join(texts)
 
 
 def survey_warnings(

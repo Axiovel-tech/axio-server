@@ -140,6 +140,17 @@ enables it.
   current one and `fit` may; a request with another is refused with the
   reason `stale` and writes nothing, so a client cannot commit a fit another
   client replaced while it was looking at the old one.
+- **A cell has one or two initiators, and A is always A0.** B, the second
+  initiator, is `UWB_INIT2_MAC` on every anchor (0: none); the cell's block
+  holds one round per initiator, so a rate preset names one round's block.
+  A survey recommends B from its inlier shares and fitted positions
+  (`survey_initiators.py`, no threshold but the 0.9 share) and the commit
+  writes it, every online tag's block first. A commit stops, and asks for a
+  new survey, as soon as an anchor of the group restarts, moves or is lost
+  while it writes; a cell apply drops a held commit, so a retry cannot undo
+  it. When A0 is not on external power and another candidate is, the survey
+  says so (`time-ref-not-a0`): changing A needs a new table and a reboot.
+  The writes are in `initiators.py` alone.
 - **A height group is "about the same height".** With one height group in
   the frame its anchors share one height exactly: ranges within one plane
   cannot tell heights apart, and the survey is `planar`. With two or more,
@@ -193,6 +204,10 @@ enables it.
   the write-and-wait is done here because the SDK's needs its own client.
 - `survey_fit.py`: anchor positions fitted to the ranges of an anchor
   survey, and the gate on committing them. Pure, numpy only.
+- `survey_initiators.py`: the initiators a survey recommends and the
+  warnings on a choice. Pure.
+- `initiators.py`: the cell's initiators as the firmware names them, their
+  apply at a survey commit and their lock warnings.
 - `verify.py`: `X-RTLS-VERIFY`.
 - `fc_identity.py`: the tag-to-drone pairing.
 - `selfcheck.py`: deprecated shim for `rtls-link selfcheck`.

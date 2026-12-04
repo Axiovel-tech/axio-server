@@ -1298,6 +1298,11 @@ class RtlsExtension(Extension):
         self._cluster_clock.on_stats(system_id, data)
         if _is_anchor_stats(role):
             await self._follow_advertised_survey(system_id, data, now)
+            # a session change after the first report (whose parameters the
+            # dump at discovery has just read) may come from a write past us
+            running = body.get("cellConfig")
+            if previous and running not in (None, previous.get("cellConfig")):
+                await self._read_cell_params(system_id, block=True)
         # STATS_FIELDS is the SDK's required legacy set of a tag; newer stats
         # (``slp`` sleep state, ``vbat`` battery voltage, the cluster clock)
         # are optional and must not gate the broadcast, or firmware without
@@ -1335,6 +1340,21 @@ class RtlsExtension(Extension):
             for entry in table.entries
         ]
 
+    async def _read_cell_params(self, system_id: int, *, block: bool) -> None:
+        """Reads an anchor's second initiator and reference to it again, and
+        with ``block`` its block: it runs another session or survey, and
+        they may have been written past this server."""
+        from .initiators import BLOCK_PARAM, INIT2_PARAM, REF2_PARAM
+
+        device = self._protocol.devices.get(system_id) if self._protocol else None
+        if device is None:
+            return
+        names = [name for name in (INIT2_PARAM, REF2_PARAM) if name in device.params]
+        for name in [BLOCK_PARAM, *names] if block else names:
+            request = self._require_protocol().request_param_read(system_id, name)
+            if request is not None:
+                await self._send(*request)
+
     async def _follow_advertised_survey(
         self, system_id: int, data: dict[str, Any], now: float
     ) -> None:
@@ -1358,6 +1378,8 @@ class RtlsExtension(Extension):
             )
             if request is not None:
                 await self._send(*request)
+            if asked_for != advertised:
+                await self._read_cell_params(system_id, block=False)
 
     async def _flush_pending_stats(self, now: float) -> None:
         """Broadcast any cached stats snapshot that is newer than the last
@@ -2434,9 +2456,11 @@ class RtlsExtension(Extension):
 
     def _on_param_cached(self, name: str) -> None:
         """A parameter entered a device's cache: the anchors on the map
-        follow, and a position that changed is pushed."""
+        follow, and a position, block or B that changed is pushed."""
+        from .initiators import BLOCK_PARAM, INIT2_PARAM
+
         self._sync_anchor_beacons()
-        if name == anchor_location.PARAM:
+        if name in (anchor_location.PARAM, BLOCK_PARAM, INIT2_PARAM):
             self._inf_pending = True
 
     def _sync_anchor_beacons(self) -> None:
@@ -2794,6 +2818,8 @@ STATS_BODY_FIELDS: tuple[tuple[str, str, Callable[[float], Any]], ...] = (
     # warning compares it with a bound, and a rounded 0.08004 would not warn
     # where the anchor's own ring does.
     ("rdev", "rangeDeviationM", float),
+    # the same against the cell's second initiator (UWB_REF2_MM)
+    ("rdev2", "rangeDeviation2M", float),
     *(
         (name, key, int if digits is None else _rounded(digits))
         for name, key, digits in TAG_SURVEY_STATS
