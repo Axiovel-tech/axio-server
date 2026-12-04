@@ -54,7 +54,10 @@ def make_network(replying: dict[int, SimpleNamespace]):
     return network, sent
 
 
-async def test_replies_are_collected_even_when_they_beat_the_wait(autojump_clock):
+@pytest.mark.parametrize("silent_first", [False, True])
+async def test_replies_are_collected_even_when_they_beat_the_wait(
+    autojump_clock, silent_first
+):
     fast, silent = Drone(1), Drone(2)
     reply = ack(MAVCommand.NAV_LAND)
     network, sent = make_network({1: reply})
@@ -63,7 +66,7 @@ async def test_replies_are_collected_even_when_they_beat_the_wait(autojump_clock
     replies = await MAVLinkNetwork.broadcast_packet_and_collect_replies(
         network,  # type: ignore[arg-type]
         ("COMMAND_LONG", {}),
-        [fast, silent],
+        [silent, fast] if silent_first else [fast, silent],
         ("COMMAND_ACK", {"command": MAVCommand.NAV_LAND}),
         timeout=0.5,
         channel="primary",
