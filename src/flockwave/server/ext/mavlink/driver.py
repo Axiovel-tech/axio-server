@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -23,7 +23,15 @@ from flockwave.gps.vectors import (
     VelocityNED,
 )
 from flockwave.spec.errors import FlockwaveErrorCode
-from trio import Event, Lock, TooSlowError, fail_after, move_on_after, sleep
+from trio import (
+    CancelScope,
+    Event,
+    Lock,
+    TooSlowError,
+    fail_after,
+    move_on_after,
+    sleep,
+)
 from trio_util import periodic
 
 from flockwave.server.command_handlers import (
@@ -142,6 +150,8 @@ SEC_TO_USEC = 1000000
 FORCE_MAGIC = 21196
 """Magic number to force an arming or disarming operation even if it is unsafe
 to do so."""
+
+_SUPERSEDED = "A newer command to the drone superseded this one"
 
 AUTOPILOT_IDENTIFICATION_TIMEOUT = 3.0
 """Seconds a parameter access waits for the first heartbeat (sent at 1 Hz)
@@ -283,6 +293,7 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
 
         self._default_timeout = 2
         self._default_retries = 10
+        self._flight_commands: dict[MAVLinkUAV, CancelScope] = {}
 
     async def broadcast_command_long(
         self,
@@ -419,6 +430,48 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
 
         return results
 
+    def _supersede_flight_command(self, uav: MAVLinkUAV) -> CancelScope:
+        """Cancels the retries of the last flight command sent to the UAV and
+        returns the cancel scope of the new one.
+        """
+        previous = self._flight_commands.get(uav)
+        if previous is not None:
+            previous.cancel()
+        scope = self._flight_commands[uav] = CancelScope()
+        return scope
+
+    @contextmanager
+    def _flight_command(self, uav: MAVLinkUAV) -> Iterator[None]:
+        """Context of a flight command sent to a single UAV; a newer flight
+        command to the same UAV cancels it, and the command then fails.
+        """
+        with self._supersede_flight_command(uav) as scope:
+            yield
+        if scope.cancelled_caught:
+            raise RuntimeError(_SUPERSEDED)
+
+    def _broadcast_flight_command(
+        self,
+        uavs: Sequence[MAVLinkUAV],
+        send_single: Callable[[MAVLinkUAV], Awaitable[Any]],
+    ) -> Callable[[MAVLinkUAV], Awaitable[Any]]:
+        """Makes a flight command about to be broadcast to the given UAVs
+        supersede the previous one of each UAV.
+
+        Returns:
+            `send_single` for the UAVs that do not acknowledge the broadcast;
+            it fails without sending anything to a UAV that was sent a newer
+            flight command since
+        """
+        issued = {uav: self._supersede_flight_command(uav) for uav in uavs}
+
+        async def send_unless_superseded(uav: MAVLinkUAV) -> Any:
+            if self._flight_commands.get(uav) is not issued[uav]:
+                raise RuntimeError(_SUPERSEDED)
+            return await send_single(uav)
+
+        return send_unless_superseded
+
     def create_uav(self, id: str) -> "MAVLinkUAV":
         """Creates a new UAV that is to be managed by this driver.
 
@@ -464,7 +517,8 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         if mode is None:
             return getattr(uav.status, "mode", "unknown mode")
         else:
-            await uav.set_mode(mode)
+            with self._flight_command(uav):
+                await uav.set_mode(mode)
             return f"Mode changed to {mode!r}"
 
     async def handle_command_servo(
@@ -1012,7 +1066,8 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
     async def _send_fly_to_target_signal_single(
         self, uav: "MAVLinkUAV", target: GPSCoordinate
     ) -> None:
-        await uav.fly_to(target)
+        with self._flight_command(uav):
+            await uav.fly_to(target)
 
     async def _send_hover_signal_broadcast(
         self, uavs: list[MAVLinkUAV], *, transport=None
@@ -1027,6 +1082,9 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         # POSHOLD followed a throttle stick left at the bottom down to the floor.
         base_mode, mode, submode = MAVModeFlag.CUSTOM_MODE_ENABLED, 17, 0
 
+        retry = self._broadcast_flight_command(
+            uavs, partial(self._send_hover_signal_single, transport=transport)
+        )
         acks = await self.broadcast_command_long(
             uavs,
             MAVCommand.DO_SET_MODE,
@@ -1035,40 +1093,35 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             param3=float(submode),
             channel=channel,
         )
-        return self._results_of_broadcast(
-            uavs,
-            acks,
-            "hold position",
-            partial(self._send_hover_signal_single, transport=transport),
-        )
+        return self._results_of_broadcast(uavs, acks, "hold position", retry)
 
     async def _send_hover_signal_single(
         self, uav: "MAVLinkUAV", *, transport=None
     ) -> None:
         channel = transport_options_to_channel(transport)
-        await uav.set_mode("brake", channel=channel)
+        with self._flight_command(uav):
+            await uav.set_mode("brake", channel=channel)
 
     async def _send_landing_signal_broadcast(
         self, uavs: list[MAVLinkUAV], *, transport=None
     ) -> dict[MAVLinkUAV, Any]:
         channel = transport_options_to_channel(transport)
+        retry = self._broadcast_flight_command(
+            uavs, partial(self._send_landing_signal_single, transport=transport)
+        )
         acks = await self.broadcast_command_long(
             uavs, MAVCommand.NAV_LAND, channel=channel
         )
-        return self._results_of_broadcast(
-            uavs,
-            acks,
-            "land",
-            partial(self._send_landing_signal_single, transport=transport),
-        )
+        return self._results_of_broadcast(uavs, acks, "land", retry)
 
     async def _send_landing_signal_single(
         self, uav: "MAVLinkUAV", *, transport=None
     ) -> None:
         channel = transport_options_to_channel(transport)
-        success = await self.send_command_long(
-            uav, MAVCommand.NAV_LAND, channel=channel
-        )
+        with self._flight_command(uav):
+            success = await self.send_command_long(
+                uav, MAVCommand.NAV_LAND, channel=channel
+            )
         if not success:
             raise RuntimeError("Landing command failed")
 
@@ -1104,6 +1157,15 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         transport=None,
     ) -> dict[MAVLinkUAV, Any]:
         channel = transport_options_to_channel(transport)
+        retry = self._broadcast_flight_command(
+            uavs,
+            partial(
+                self._send_motor_start_stop_signal_single,
+                start=start,
+                force=force,
+                transport=transport,
+            ),
+        )
         acks = await self.broadcast_command_long(
             uavs,
             MAVCommand.COMPONENT_ARM_DISARM,
@@ -1112,25 +1174,18 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             channel=channel,
         )
         return self._results_of_broadcast(
-            uavs,
-            acks,
-            "arm" if start else "disarm",
-            partial(
-                self._send_motor_start_stop_signal_single,
-                start=start,
-                force=force,
-                transport=transport,
-            ),
+            uavs, acks, "arm" if start else "disarm", retry
         )
 
     async def _send_motor_start_stop_signal_single(
         self, uav: "MAVLinkUAV", start: bool, force: bool = False, *, transport=None
     ) -> None:
         channel = transport_options_to_channel(transport)
-        if start:
-            await uav.arm(force=force, channel=channel)
-        else:
-            await uav.disarm(force=force, channel=channel)
+        with self._flight_command(uav):
+            if start:
+                await uav.arm(force=force, channel=channel)
+            else:
+                await uav.disarm(force=force, channel=channel)
 
     async def _send_reset_signal_broadcast(
         self, uavs: list[MAVLinkUAV], component, *, transport=None
@@ -1177,24 +1232,22 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         self, uavs: list[MAVLinkUAV], *, transport=None
     ) -> dict[MAVLinkUAV, Any]:
         channel = transport_options_to_channel(transport)
+        retry = self._broadcast_flight_command(
+            uavs, partial(self._send_return_to_home_signal_single, transport=transport)
+        )
         acks = await self.broadcast_command_long(
             uavs, MAVCommand.NAV_RETURN_TO_LAUNCH, channel=channel
         )
-        return self._results_of_broadcast(
-            uavs,
-            acks,
-            "return to home",
-            partial(self._send_return_to_home_signal_single, transport=transport),
-        )
+        return self._results_of_broadcast(uavs, acks, "return to home", retry)
 
     async def _send_return_to_home_signal_single(
         self, uav: "MAVLinkUAV", *, transport=None
     ) -> None:
         channel = transport_options_to_channel(transport)
-
-        success = await self.send_command_long(
-            uav, MAVCommand.NAV_RETURN_TO_LAUNCH, channel=channel
-        )
+        with self._flight_command(uav):
+            success = await self.send_command_long(
+                uav, MAVCommand.NAV_RETURN_TO_LAUNCH, channel=channel
+            )
 
         if not success:
             raise RuntimeError("Return to home command failed")
@@ -1203,6 +1256,9 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         self, uavs: list[MAVLinkUAV], *, transport=None
     ) -> dict[MAVLinkUAV, Any]:
         channel = transport_options_to_channel(transport)
+        retry = self._broadcast_flight_command(
+            uavs, partial(self._send_shutdown_signal_single, transport=transport)
+        )
         disarm_acks = await self.broadcast_command_long(
             uavs,
             MAVCommand.COMPONENT_ARM_DISARM,
@@ -1226,29 +1282,22 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             for uav in uavs
             if uav in disarm_acks and uav in shutdown_acks
         }
-        return self._results_of_broadcast(
-            uavs,
-            acks,
-            "shutdown",
-            partial(self._send_shutdown_signal_single, transport=transport),
-        )
+        return self._results_of_broadcast(uavs, acks, "shutdown", retry)
 
     async def _send_shutdown_signal_single(
         self, uav: "MAVLinkUAV", *, transport=None
     ) -> None:
         channel = transport_options_to_channel(transport)
-
-        await self._send_motor_start_stop_signal_single(
-            uav, start=False, force=True, transport=transport
-        )
-
-        if not await self.send_command_long(
-            uav,
-            MAVCommand.PREFLIGHT_REBOOT_SHUTDOWN,
-            2,  # shutdown autopilot
-            param6=RebootShutdownConditions.FORCE,
-            channel=channel,
-        ):
+        with self._flight_command(uav):
+            await uav.disarm(force=True, channel=channel)
+            success = await self.send_command_long(
+                uav,
+                MAVCommand.PREFLIGHT_REBOOT_SHUTDOWN,
+                2,  # shutdown autopilot
+                param6=RebootShutdownConditions.FORCE,
+                channel=channel,
+            )
+        if not success:
             raise RuntimeError("Failed to send shutdown command to autopilot")
 
     async def _send_takeoff_signal_single(
@@ -1259,17 +1308,14 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             return
 
         channel = transport_options_to_channel(transport)
+        with self._flight_command(uav):
+            await uav.arm(channel=channel)
 
-        await self._send_motor_start_stop_signal_single(
-            uav, start=True, transport=transport
-        )
+            # Wait a bit to give the autopilot some time to start the motors,
+            # just in case. Not sure whether this is needed.
+            await sleep(0.1)
 
-        # Wait a bit to give the autopilot some time to start the motors, just
-        # in case. Not sure whether this is needed.
-        await sleep(0.1)
-
-        # Send the takeoff command
-        await uav.takeoff_to_relative_altitude(2.5, channel=channel)
+            await uav.takeoff_to_relative_altitude(2.5, channel=channel)
 
     async def _set_parameter_single(
         self, uav: "MAVLinkUAV", name: str, value: Any
