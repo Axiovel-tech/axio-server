@@ -1023,7 +1023,9 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         # hardcoding the ArduCopter mode numbers here. If we wanted to do this
         # properly, we would not be able to broadcast because different UAVs
         # may have different autopilots and the mode numbers might be different.
-        base_mode, mode, submode = MAVModeFlag.CUSTOM_MODE_ENABLED, 16, 0
+        # BRAKE (17) holds position and altitude without reading the RC sticks;
+        # POSHOLD followed a throttle stick left at the bottom down to the floor.
+        base_mode, mode, submode = MAVModeFlag.CUSTOM_MODE_ENABLED, 17, 0
 
         acks = await self.broadcast_command_long(
             uavs,
@@ -1044,7 +1046,7 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         self, uav: "MAVLinkUAV", *, transport=None
     ) -> None:
         channel = transport_options_to_channel(transport)
-        await uav.set_mode("pos hold", channel=channel)
+        await uav.set_mode("brake", channel=channel)
 
     async def _send_landing_signal_broadcast(
         self, uavs: list[MAVLinkUAV], *, transport=None
