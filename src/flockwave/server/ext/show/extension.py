@@ -73,6 +73,7 @@ class DroneShowExtension(Extension):
         self._show_tasks = None
 
         self._config = DroneShowConfiguration()
+        self._last_not_ready_warning: tuple[object, str] | None = None
         self._lights = LightConfiguration()
 
     def exports(self) -> dict[str, Any]:
@@ -84,6 +85,7 @@ class DroneShowExtension(Extension):
             "get_point_of_no_return_seconds": self._get_point_of_no_return_seconds,
             "is_start_locked": self._is_start_locked,
             "schedule_start": self._schedule_start,
+            "warn_start_not_ready": self._warn_start_not_ready,
         }
 
     def handle_SHOW_CFG(self, message, sender, hub):
@@ -254,6 +256,25 @@ class DroneShowExtension(Extension):
         ):
             self.app.request_to_send_SYS_MSG_message(message, severity=Severity.WARNING)
 
+    def _warn_start_not_ready(self, reason: str) -> None:
+        """Warns the operator that not every drone of the show is ready for the
+        scheduled start. The start time and the authorization stay as they are:
+        cancelling is the operator's decision (a drone may be left out on
+        purpose, and a short network starvation is not a reason to abort).
+        The same reason is reported once per scheduled start.
+
+        Args:
+            reason: which drones are not ready and why, for the operator
+        """
+        key = (self._config.start_time_on_clock, reason)
+        if key == getattr(self, "_last_not_ready_warning", None):
+            return
+        self._last_not_ready_warning = key
+        message = f"Not every drone of the show is ready: {reason}"
+        self.log.warning(message)
+        if self.app is not None:
+            self.app.request_to_send_SYS_MSG_message(message, severity=Severity.WARNING)
+
     def _get_clock(self) -> ShowClock | None:
         """Returns a reference to the show clock."""
         return self._clock
@@ -406,6 +427,15 @@ class DroneShowExtension(Extension):
         assert self.app is not None
         updated_signal = self.app.import_api("signals").get("show:config_updated")
         updated_signal.send(self, config=self._config.clone())
+
+        # Clients read the settings again: a start the server cancelled, or
+        # one that another client set, would not reach them otherwise
+        hub = self.app.message_hub
+        hub.enqueue_broadcast_message(
+            hub.create_notification(
+                {"type": "X-SHOW-CFG", "configuration": self._config.json}
+            )
+        )
 
     def _on_lights_updated(self, sender) -> None:
         """Handler that is called when the configuration of the LED lights was
