@@ -313,10 +313,11 @@ def skip_refusal(
     for anchor in sorted(anchors):
         others = [other for other in anchors if other != anchor]
         links = sum(frozenset((anchor, other)) not in left_out for other in others)
-        if links < min(3, len(others)):
+        needed = min(3, len(others))
+        if links < needed:
             return (
-                f"Skipping pairs leaves anchor {anchor} with {links} links,"
-                " a position needs three"
+                f"Skipping pairs leaves anchor {anchor} with {links} of the"
+                f" {needed} links a position needs"
             )
     return None
 
@@ -560,7 +561,8 @@ class _Problem:
 
     def variants(self, start: np.ndarray) -> Iterator[np.ndarray]:
         """The start, every exchange of two anchors, and each anchor
-        reflected through the plane of the three nearest anchors it ranged."""
+        reflected through the plane of the three nearest anchors it ranged
+        that are not in one line."""
         yield start
         for i, j in combinations(range(self.count), 2):
             exchanged = start.copy()
@@ -572,17 +574,18 @@ class _Problem:
                 for k, (a, b) in enumerate(zip(self.first, self.second))
                 if i in (a, b)
             )
-            if len(ranged) < 3:
-                continue
-            base, second, third = (start[other] for _, other in ranged[:3])
-            normal = np.cross(second - base, third - base)
-            length = np.linalg.norm(normal)
-            if length < 1e-9:
-                continue
-            normal /= length
-            reflected = start.copy()
-            reflected[i] -= 2.0 * ((start[i] - base) @ normal) * normal
-            yield reflected
+            for base, second, third in combinations(
+                (start[other] for _, other in ranged), 3
+            ):
+                normal = np.cross(second - base, third - base)
+                length = np.linalg.norm(normal)
+                if length < 1e-9:
+                    continue
+                normal /= length
+                reflected = start.copy()
+                reflected[i] -= 2.0 * ((start[i] - base) @ normal) * normal
+                yield reflected
+                break
 
     def uncertainty(self, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Per anchor: the predicted standard deviation of its position, and
@@ -908,22 +911,19 @@ def fit_survey(
     residual = problem.range_residuals(positions)
     rms = float(np.sqrt(np.mean(residual**2))) if len(residual) else 0.0
     at = dict(zip(anchors, positions))
-    off = dict(zip(problem.pairs, residual)) | {
-        (a, b): float(np.linalg.norm(at[a] - at[b])) - ranges[a, b]
-        for a, b in ranges.keys() - used.keys()
-    }
+    apart = {(a, b): float(np.linalg.norm(at[a] - at[b])) for a, b in ranges}
     pairs = tuple(
         PairFit(
             a=a,
             b=b,
-            range_m=ranges[a, b],
+            range_m=measured,
             ab=measurements.get((a, b)),
             ba=measurements.get((b, a)),
-            fitted_m=float(ranges[a, b] + off[a, b]),
-            residual_m=float(off[a, b]),
+            fitted_m=apart[a, b],
+            residual_m=apart[a, b] - measured,
             skipped=(a, b) not in used,
         )
-        for a, b in ranges
+        for (a, b), measured in ranges.items()
     )
     reports, reasons = _anchor_fits(problem, anchors, positions, residual, stored)
     for i, why in undecided.items():

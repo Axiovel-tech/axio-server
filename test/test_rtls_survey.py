@@ -907,7 +907,7 @@ async def test_an_anchor_that_does_not_range_in_the_cell_may_be_left_out(
         ),
         (
             {"skipPairs": [[203, 202]]},
-            "Skipping pairs leaves anchor 202 with 2 links, a position needs three",
+            "Skipping pairs leaves anchor 202 with 2 of the 3 links a position needs",
         ),
     ],
 )

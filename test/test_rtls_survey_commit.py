@@ -759,7 +759,7 @@ async def test_a_fit_that_cannot_skip_its_pairs_is_refused_and_the_held_one_stay
         ([[201, 209]], "A skipped pair names anchor 209, which is not in the survey"),
         (
             [[204, 202]],
-            "Skipping pairs leaves anchor 202 with 2 links, a position needs three",
+            "Skipping pairs leaves anchor 202 with 2 of the 3 links a position needs",
         ),
     ):
         answer = await request(cell, builder, hub, "fit", skipPairs=skip)

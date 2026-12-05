@@ -927,7 +927,7 @@ def test_a_skipped_pair_without_a_range_is_not_missing():
     measurements = survey(FIVE, drop={(302, 305)})
     skip = [(305, 302)]
 
-    with pytest.raises(SurveyFitError, match="anchor 302 with 2 links"):
+    with pytest.raises(SurveyFitError, match="anchor 302 with 2 of the 3 links"):
         fit_survey(list(FIVE), measurements, FIVE_FRAME, skip=[*skip, (302, 303)])
     fit = fit_survey(
         list(FIVE), measurements, FIVE_FRAME, placement=rough(FIVE), skip=skip
@@ -965,22 +965,22 @@ def test_a_skipped_pair_raises_no_warning_of_its_directions():
         (
             list(TWO_TIERS),
             [(101, b) for b in (102, 103, 104, 105, 106)],
-            "Skipping pairs leaves anchor 101 with 2 links, a position needs three",
+            "Skipping pairs leaves anchor 101 with 2 of the 3 links a position needs",
         ),
         (
             list(TWO_TIERS),
             [(108, 107), (107, 101), (107, 102), (107, 103), (107, 104)],
-            "Skipping pairs leaves anchor 107 with 2 links, a position needs three",
+            "Skipping pairs leaves anchor 107 with 2 of the 3 links a position needs",
         ),
         (
             list(FIVE)[:4],
             [(303, 301)],
-            "Skipping pairs leaves anchor 301 with 2 links, a position needs three",
+            "Skipping pairs leaves anchor 301 with 2 of the 3 links a position needs",
         ),
         (
             list(TRIANGLE),
             [(2, 3)],
-            "Skipping pairs leaves anchor 2 with 1 links, a position needs three",
+            "Skipping pairs leaves anchor 2 with 1 of the 2 links a position needs",
         ),
     ],
 )
@@ -1384,3 +1384,32 @@ def test_the_preset_of_five_anchors_has_one_group():
     frame = Frame.two_tiers([1, 2, 3, 4, 5])
 
     assert (frame.height_groups, frame.upper) == (((1, 2, 3, 4),), (5,))
+
+
+def test_a_skipped_pair_that_leaves_a_height_open_blocks_its_anchor():
+    """Without its range to 505, 506 ranges only anchors of one plane, and
+    the three nearest of them stand in one line."""
+    layout = {
+        501: (0.0, 0.0, 0.0),
+        502: (6.0, 0.0, 0.0),
+        503: (3.0, 0.0, 0.0),
+        504: (2.0, 9.0, 0.0),
+        505: (3.0, 4.0, -2.0),
+        506: (3.0, 1.0, 3.0),
+    }
+    frame = Frame(
+        origin=501,
+        x_axis=502,
+        height_groups=((501, 502, 503, 504),),
+        upper=(505,),
+        y_positive=504,
+    )
+    placement = {a: point[:2] for a, point in layout.items()}
+
+    def fitted(skip):
+        return fit_survey(
+            list(layout), survey(layout), frame, placement=placement, skip=skip
+        )
+
+    assert fitted([]).blocked == ()
+    assert codes(fitted([(505, 506)]).blocked) == [("not-located", 506, None)]
