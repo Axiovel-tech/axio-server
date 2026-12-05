@@ -701,6 +701,76 @@ async def test_fit_refits_the_held_measurement_without_ranging(
     assert answer["survey"]["placement"] is None
 
 
+def _skipped(survey):
+    return [(pair["a"], pair["b"]) for pair in survey["pairs"] if pair.get("skipped")]
+
+
+async def test_skipped_pairs_are_echoed_and_kept_replaced_or_cleared_by_a_fit(
+    dialect, nursery, autojump_clock, builder, hub
+):
+    cell = await survey_cell(dialect, nursery, TIERS)
+    cell.error[203, 206] = cell.error[206, 203] = 1.5
+
+    survey = await measure(
+        cell, builder, hub, skipPairs=[[206, 203], [203, 206], [206, 203]]
+    )
+
+    assert survey["skipPairs"] == [[203, 206]]
+    assert _skipped(survey) == [(203, 206)]
+    assert survey["gate"] == {"blocked": [], "warnings": []}
+    pair = next(p for p in survey["pairs"] if p.get("skipped"))
+    assert pair["residualM"] == pytest.approx(-1.5, abs=1e-3)
+    for system_id, truth in TIERS.items():
+        fitted = survey["fit"]["anchors"][str(system_id)]
+        assert (fitted["x"], fitted["y"], fitted["z"]) == pytest.approx(truth, abs=1e-3)
+    assert survey["steps"] == 8 and len(survey["pairs"]) == 28
+
+    # without skipPairs a fit keeps them
+    answer = await request(cell, builder, hub, "fit")
+    assert answer["result"] == "fitted"
+    assert answer["survey"]["skipPairs"] == [[203, 206]]
+
+    # a list replaces them
+    answer = await request(
+        cell, builder, hub, "fit", skipPairs=[[207, 201], [203, 206], [201, 207]]
+    )
+    assert answer["result"] == "fitted"
+    assert answer["survey"]["skipPairs"] == [[201, 207], [203, 206]]
+    assert _skipped(answer["survey"]) == [(201, 207), (203, 206)]
+    assert answer["survey"]["fit"]["anchors"]["201"]["links"] == 6
+
+    # an empty list clears them, and the bias is back in the fit
+    answer = await request(cell, builder, hub, "fit", skipPairs=[])
+    survey = answer["survey"]
+    assert (answer["result"], survey["skipPairs"], _skipped(survey)) == (
+        "fitted",
+        [],
+        [],
+    )
+    assert ("pair", 203, 206) in _codes(survey["gate"]["warnings"])
+
+
+async def test_a_fit_that_cannot_skip_its_pairs_is_refused_and_the_held_one_stays(
+    cell, builder, hub, autojump_clock
+):
+    held = await measure(cell, builder, hub)
+
+    for skip, reason in (
+        ([[201, 209]], "A skipped pair names anchor 209, which is not in the survey"),
+        (
+            [[204, 202]],
+            "Skipping pairs leaves anchor 202 with 2 of the 3 links a position needs",
+        ),
+    ):
+        answer = await request(cell, builder, hub, "fit", skipPairs=skip)
+        assert (answer["result"], answer["reason"]) == ("refused", reason)
+        assert answer["survey"] == held
+
+    response = await request(cell, builder, hub, "fit", skipPairs=[[201, 201]])
+    assert response["type"] == "ACK-NAK"
+    assert cell.ext._survey.json == held
+
+
 async def test_a_fit_that_cannot_run_is_refused_and_the_held_one_stays(
     cell, builder, hub, autojump_clock
 ):

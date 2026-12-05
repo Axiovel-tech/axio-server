@@ -12,9 +12,11 @@ from .survey_fit import Frame
 __all__ = (
     "DEFAULT_ROUNDS",
     "Placement",
+    "SkipPairs",
     "frame_json",
     "parse_frame",
     "parse_placement",
+    "parse_skip_pairs",
     "parse_start",
     "placement_json",
 )
@@ -25,6 +27,9 @@ ROUNDS = range(20, 1001)
 
 #: rough ``(x, y)`` or ``(x, y, z)`` per anchor, metres in the declared frame
 Placement = dict[int, tuple[float, ...]]
+
+#: pairs of system IDs the fit leaves out, each ascending, in order
+SkipPairs = tuple[tuple[int, int], ...]
 
 
 def _is_id(value: Any) -> bool:
@@ -131,3 +136,25 @@ def placement_json(placement: Optional[Placement]) -> Optional[dict[str, Any]]:
     if placement is None:
         return None
     return {str(key): dict(zip("xyz", point)) for key, point in placement.items()}
+
+
+def _is_pair(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and all(_is_id(entry) for entry in value)
+        and value[0] != value[1]
+    )
+
+
+def parse_skip_pairs(raw: Any) -> SkipPairs:
+    """The pairs a request leaves out of the fit, each once; none for None.
+
+    Raises:
+        ValueError: for a malformed list.
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(_is_pair(pair) for pair in raw):
+        raise ValueError("Invalid skipPairs: expected a list of pairs of system IDs")
+    return tuple(sorted({(min(pair), max(pair)) for pair in raw}))
