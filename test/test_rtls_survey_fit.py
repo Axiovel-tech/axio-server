@@ -19,6 +19,7 @@ from flockwave.server.ext.rtls.survey_fit import (
     _Solution,
     fit_survey,
     frame_refusal,
+    skip_refusal,
 )
 
 NOISE_M = 0.02
@@ -855,6 +856,153 @@ def test_pair_with_no_usable_direction_is_missing():
     assert codes(fit.blocked) == [("pair-missing", 101, 108)]
     assert fit.blocked[0].detail == "too few valid ranges"
     assert len(fit.pairs) == 27
+
+
+def biased(layout, pair, bias_m):
+    """A survey without noise whose ``pair`` reads ``bias_m`` long both ways,
+    as through a pillar."""
+    measurements = survey(layout, noise=0.0)
+    for key in (pair, pair[::-1]):
+        measurements[key] = DirectedRange(
+            measurements[key].range_m + bias_m, 0.005, 96, 0.96
+        )
+    return measurements
+
+
+def test_a_skipped_pair_leaves_its_bias_out_of_the_fit():
+    measurements = biased(TWO_TIERS, (103, 106), 1.5)
+
+    polluted = fit_survey(list(TWO_TIERS), measurements, TWO_TIERS_FRAME)
+    fit = fit_survey(list(TWO_TIERS), measurements, TWO_TIERS_FRAME, skip=[(106, 103)])
+
+    assert polluted.rms_m > 0.05
+    assert ("pair", 103, 106) in codes(polluted.warnings)
+    assert worst_error(fit, TWO_TIERS) < 1e-6
+    assert fit.rms_m < 1e-6 and fit.worst_m < 1e-6
+    assert fit.blocked == () and fit.warnings == ()
+    pair = next(p for p in fit.pairs if (p.a, p.b) == (103, 106))
+    assert pair.skipped
+    assert pair.range_m == pytest.approx(dist(TWO_TIERS[103], TWO_TIERS[106]) + 1.5)
+    assert pair.residual_m == pytest.approx(-1.5, abs=1e-6)
+    assert pair.fitted_m == pytest.approx(pair.range_m + pair.residual_m)
+    assert pair.ab == measurements[103, 106] and pair.ba == measurements[106, 103]
+    assert [(p.a, p.b) for p in fit.pairs if p.skipped] == [(103, 106)]
+    assert len(fit.pairs) == 28
+
+
+def test_a_skipped_pair_does_not_count_in_the_anchors_links_or_residuals():
+    fit = fit_survey(
+        list(TWO_TIERS),
+        biased(TWO_TIERS, (103, 106), 1.5),
+        TWO_TIERS_FRAME,
+        skip=[(103, 106), (106, 103)],
+    )
+
+    links = {anchor: report.links for anchor, report in fit.anchors.items()}
+    assert links == {a: 6 if a in (103, 106) else 7 for a in TWO_TIERS}
+    assert fit.anchors[103].worst_pair_m < 1e-6
+    assert fit.anchors[106].residual_rms_m < 1e-6
+
+
+def test_the_json_of_the_pairs_not_skipped_is_unchanged():
+    clean = fit_survey(list(TWO_TIERS), survey(TWO_TIERS, noise=0.0), TWO_TIERS_FRAME)
+    fit = fit_survey(
+        list(TWO_TIERS),
+        biased(TWO_TIERS, (103, 106), 1.5),
+        TWO_TIERS_FRAME,
+        skip=[(103, 106)],
+    )
+
+    entries = fit.json["pairs"]
+    assert [entry for entry in entries if "skipped" not in entry] == [
+        entry for entry in clean.json["pairs"] if (entry["a"], entry["b"]) != (103, 106)
+    ]
+    skipped = entries[[(e["a"], e["b"]) for e in entries].index((103, 106))]
+    assert skipped["skipped"] is True
+    assert skipped["residualM"] == pytest.approx(-1.5, abs=1e-4)
+    assert skipped["fittedM"] == round(dist(TWO_TIERS[103], TWO_TIERS[106]), 4)
+
+
+def test_a_skipped_pair_without_a_range_is_not_missing():
+    measurements = survey(FIVE, drop={(302, 305)})
+    skip = [(305, 302)]
+
+    with pytest.raises(SurveyFitError, match="anchor 302 with 2 links"):
+        fit_survey(list(FIVE), measurements, FIVE_FRAME, skip=[*skip, (302, 303)])
+    fit = fit_survey(
+        list(FIVE), measurements, FIVE_FRAME, placement=rough(FIVE), skip=skip
+    )
+
+    assert fit.blocked == ()
+    assert worst_error(fit, FIVE) < 0.20
+    assert len(fit.pairs) == 9 and not any(pair.skipped for pair in fit.pairs)
+
+
+def test_a_skipped_pair_raises_no_warning_of_its_directions():
+    measurements = survey(TWO_TIERS, noise=0.0)
+    measurements[104, 107] = DirectedRange(
+        measurements[104, 107].range_m + 0.4, 0.005, 80, 0.8
+    )
+
+    warned = fit_survey(list(TWO_TIERS), measurements, TWO_TIERS_FRAME)
+    fit = fit_survey(list(TWO_TIERS), measurements, TWO_TIERS_FRAME, skip=[(104, 107)])
+
+    assert codes(warned.warnings) == [
+        ("asymmetry", 104, 107),
+        ("low-share", 107, 104),
+    ]
+    assert fit.warnings == () and fit.blocked == ()
+
+
+@pytest.mark.parametrize(
+    ("anchors", "skip", "reason"),
+    [
+        (
+            list(TWO_TIERS),
+            [(101, 109)],
+            "A skipped pair names anchor 109, which is not in the survey",
+        ),
+        (
+            list(TWO_TIERS),
+            [(101, b) for b in (102, 103, 104, 105, 106)],
+            "Skipping pairs leaves anchor 101 with 2 links, a position needs three",
+        ),
+        (
+            list(TWO_TIERS),
+            [(108, 107), (107, 101), (107, 102), (107, 103), (107, 104)],
+            "Skipping pairs leaves anchor 107 with 2 links, a position needs three",
+        ),
+        (
+            list(FIVE)[:4],
+            [(303, 301)],
+            "Skipping pairs leaves anchor 301 with 2 links, a position needs three",
+        ),
+        (
+            list(TRIANGLE),
+            [(2, 3)],
+            "Skipping pairs leaves anchor 2 with 1 links, a position needs three",
+        ),
+    ],
+)
+def test_skipping_pairs_that_leave_an_anchor_too_few_links_is_refused(
+    anchors, skip, reason
+):
+    assert skip_refusal(skip, anchors) == reason
+    frame = Frame(origin=anchors[0], x_axis=anchors[1])
+    with pytest.raises(SurveyFitError, match=re.escape(reason)):
+        fit_survey(anchors, survey(TWO_TIERS | FIVE | TRIANGLE), frame, skip=skip)
+
+
+def test_an_anchor_may_keep_exactly_the_links_it_needs():
+    four_of_101 = [(101, b) for b in (102, 103, 104, 105)]
+
+    assert skip_refusal(four_of_101, list(TWO_TIERS)) is None
+    assert skip_refusal([], list(TRIANGLE)) is None
+    fit = fit_survey(
+        list(TWO_TIERS), survey(TWO_TIERS), TWO_TIERS_FRAME, skip=four_of_101
+    )
+    assert fit.anchors[101].links == 3
+    assert fit.blocked == ()
 
 
 def test_usable_direction_needs_twenty_inliers_and_half_the_ranges():

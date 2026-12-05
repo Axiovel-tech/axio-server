@@ -185,7 +185,7 @@ enables it.
 - `tag_table.py`: a tag's anchor table assembled from `antbl`.
 - `survey.py`: `X-RTLS-SURVEY`, the survey run as a state machine and its
   commit; `survey_group.py` who takes part and in which order,
-  `survey_request.py` the request's frame and placement,
+  `survey_request.py` the request's frame, placement and skipped pairs,
   `survey_notify.py` the pushes of its state,
   `survey_commit.py` the survey ID and the `UWB_LOC` values and write.
 - `survey_step.py`: one survey step on the anchors, over the extension's

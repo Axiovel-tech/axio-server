@@ -47,6 +47,7 @@ IDLE = {
     "commit": None,
     "frame": None,
     "placement": None,
+    "skipPairs": [],
 }
 #: 100 rounds of a 20 ms block: the wait for a step's reports, in seconds
 STEP_LIMIT = 7.5
@@ -900,6 +901,14 @@ async def test_an_anchor_that_does_not_range_in_the_cell_may_be_left_out(
             {"frame": {"origin": 201, "xAxis": 201}},
             "The origin and the +x anchor must be two anchors",
         ),
+        (
+            {"skipPairs": [[201, 209]]},
+            "A skipped pair names anchor 209, which is not in the survey",
+        ),
+        (
+            {"skipPairs": [[203, 202]]},
+            "Skipping pairs leaves anchor 202 with 2 links, a position needs three",
+        ),
     ],
 )
 async def test_start_is_refused_for_a_group_or_frame_that_cannot_work(
@@ -936,6 +945,19 @@ async def test_a_second_start_is_refused_while_a_survey_runs(
         {"action": "start", "anchors": IDS, "frame": FRAME | {"heightGroups": 201}},
         {"action": "start", "anchors": IDS, "frame": FRAME | {"heightGroups": [201]}},
         {"action": "start", "anchors": IDS, "frame": FRAME | {"upper": [True]}},
+        *(
+            {"action": "start", "anchors": IDS, "frame": TWO_TIERS, "skipPairs": p}
+            for p in (
+                [201, 202],
+                [[201]],
+                [[201, 202, 203]],
+                [[201, 201]],
+                [[201, "A2"]],
+                [[201, True]],
+                [(201, 202.5)],
+                {"201": 202},
+            )
+        ),
         *(
             {"action": "start", "anchors": IDS, "frame": TWO_TIERS, "placement": p}
             for p in (
