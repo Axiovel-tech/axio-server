@@ -181,12 +181,13 @@ enables it.
 - `cluster_clock.py`: the wall-clock estimate of the cluster clock.
 - `survey_view.py`: the survey the cell is on: the `survey` member of
   `X-RTLS-INF`, the lock warnings `not-surveyed`, `range-deviation` and
-  `range-deviation-danger`, the
-  Verify rules `survey` and `anchors`.
+  `range-deviation-danger`, and the Verify rules `survey` and `anchors`.
+  Each anchor is graded once using the larger absolute deviation from
+  either initiator (`rdev`, `rdev2`). Missing readings are unknown.
 - `tag_table.py`: a tag's anchor table assembled from `antbl`.
 - `survey.py`: `X-RTLS-SURVEY`, the survey run as a state machine and its
   commit; `survey_group.py` who takes part and in which order,
-  `survey_request.py` the request's frame and placement,
+  `survey_request.py` the request's frame, placement and skipped pairs,
   `survey_notify.py` the pushes of its state,
   `survey_commit.py` the survey ID and the `UWB_LOC` values and write.
 - `survey_step.py`: one survey step on the anchors, over the extension's

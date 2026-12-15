@@ -10,7 +10,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from time import monotonic
+
+import trio
 
 __all__ = ("Status", "now_utc", "provenance")
 
@@ -60,7 +61,7 @@ class Status:
         self.file = None
 
     def snapshot(self) -> dict[str, object]:
-        now = monotonic()
+        now = trio.current_time()
         self._samples.append((now, self._bytes_received))
         then, received_then = self._samples[0]
         rate = (
