@@ -54,15 +54,18 @@ from .survey_fit import (
     SurveyFitError,
     fit_survey,
     frame_refusal,
+    skip_refusal,
 )
 from .survey_group import Anchor, armed_refusal, block_ms, select_group, step_order
 from .survey_notify import Pulse, StatePusher
 from .survey_request import (
     DEFAULT_ROUNDS,
     Placement,
+    SkipPairs,
     frame_json,
     parse_frame,
     parse_placement,
+    parse_skip_pairs,
     parse_start,
     placement_json,
 )
@@ -109,6 +112,7 @@ class _Run:
     block_ms: int
     frame: Frame
     placement: Optional[Placement]
+    skip: SkipPairs
     #: each anchor's boot count and the uptime of its stat frames, as last
     #: seen; None while not reported
     booted: dict[int, tuple[Optional[int], Optional[int]]]
@@ -237,6 +241,7 @@ class Survey:
             "commit": None,
             "frame": None,
             "placement": None,
+            "skipPairs": [],
         }
         run = self._run
         if run is None:
@@ -248,6 +253,7 @@ class Survey:
             "commit": copy.deepcopy(run.commit),
             "frame": frame_json(run.frame),
             "placement": placement_json(run.placement),
+            "skipPairs": [list(pair) for pair in run.skip],
         }
         if self.state == "measuring":
             state["initiator"] = run.order[run.step - 1].system_id
@@ -317,6 +323,7 @@ class Survey:
     async def start(self, body: dict[str, Any]) -> _Answer:
         requested, rounds, raw_frame = parse_start(body)
         placement = parse_placement(body.get("placement"))
+        skip = parse_skip_pairs(body.get("skipPairs"))
         ext = self._ext
         nursery = ext._nursery
         anchors, reason = self._group(requested)
@@ -327,10 +334,10 @@ class Survey:
             frame = parse_frame(raw_frame, ids)
         except SurveyFitError as ex:
             return "refused", str(ex)
-        reason = frame_refusal(frame, ids)
+        reason = frame_refusal(frame, ids) or skip_refusal(skip, ids)
         if reason is not None:
             return "refused", reason
-        run = self._run = self._new_run(anchors, rounds, frame, placement)
+        run = self._run = self._new_run(anchors, rounds, frame, placement, skip)
         self.state, self.reason = "measuring", None
         nursery.start_soon(self._survey, run)
         self._notify()
@@ -362,6 +369,7 @@ class Survey:
         rounds: int,
         frame: Frame,
         placement: Optional[Placement],
+        skip: SkipPairs,
     ) -> _Run:
         ext = self._ext
         return _Run(
@@ -371,6 +379,7 @@ class Survey:
             block_ms=block_ms(ext, anchors),
             frame=frame,
             placement=placement,
+            skip=skip,
             booted={
                 anchor.system_id: self._boot_marks(
                     anchor.system_id, ext._fresh_stats(anchor.system_id) or {}
@@ -401,7 +410,7 @@ class Survey:
         frame, reason = stored_frame(stored)
         if frame is None:
             return Check(None, reason)
-        run = self._check = self._new_run(anchors, DEFAULT_ROUNDS, frame, None)
+        run = self._check = self._new_run(anchors, DEFAULT_ROUNDS, frame, None, ())
         failure: Optional[str] = None
         try:
             try:
@@ -420,7 +429,7 @@ class Survey:
         if failure is not None:
             return done
         try:
-            return replace(done, fit=self._fitted(run, frame, None))
+            return replace(done, fit=self._fitted(run, frame, None, run.skip))
         except SurveyFitError as ex:
             return replace(done, reason=str(ex))
 
@@ -445,14 +454,17 @@ class Survey:
         if run is None or self.state != "ready":
             return "refused", "There is no measurement to fit"
         placement = parse_placement(body.get("placement"))
+        skip = run.skip
+        if body.get("skipPairs") is not None:
+            skip = parse_skip_pairs(body["skipPairs"])
         try:
             frame = run.frame
             if body.get("frame") is not None:
                 frame = parse_frame(body["frame"], run.ids)
-            fit = self._fitted(run, frame, placement)
+            fit = self._fitted(run, frame, placement, skip)
         except SurveyFitError as ex:
             return "refused", str(ex)
-        run.frame, run.placement, run.fit = frame, placement, fit
+        run.frame, run.placement, run.skip, run.fit = frame, placement, skip, fit
         run.commit = run.plan = self.reason = None
         self._notify()
         return "fitted", None
@@ -555,7 +567,7 @@ class Survey:
             if failure is None and not run.cancelled:
                 await read_stored(self._ext, run.ids, fresh=False)
                 try:
-                    run.fit = self._fitted(run, run.frame, run.placement)
+                    run.fit = self._fitted(run, run.frame, run.placement, run.skip)
                 except SurveyFitError as ex:
                     failure = str(ex)
         except Exception as ex:
@@ -643,7 +655,11 @@ class Survey:
                 await self._changed.wait()
 
     def _fitted(
-        self, run: _Run, frame: Frame, placement: Optional[Placement]
+        self,
+        run: _Run,
+        frame: Frame,
+        placement: Optional[Placement],
+        skip: SkipPairs,
     ) -> SurveyFit:
         return fit_survey(
             run.ids,
@@ -651,6 +667,7 @@ class Survey:
             frame,
             placement=placement,
             stored=stored_positions(self._ext, run.ids),
+            skip=skip,
         )
 
 

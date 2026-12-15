@@ -6,21 +6,23 @@ import hashlib
 import json
 import os
 import zlib
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from time import monotonic
 from typing import Protocol
 
 import trio
 
 from flockwave.server.errors import FlockwaveError
 
-from .ftp_client import CHUNK_SIZE, FTPClient
+from .ftp_client import CHUNK_SIZE, FTPClient, FTPError
 
 __all__ = (
+    "BurstSource",
     "Coverage",
     "FileProgress",
     "PartialFile",
+    "Source",
     "VerificationError",
     "digest",
     "fetch_file",
@@ -35,6 +37,10 @@ _CRC_BYTES_PER_SECOND = 128 * 1024
 """Conservative SD-card rate for the flight controller's whole-file CRC."""
 
 _SMALL_GAP = 4 * CHUNK_SIZE
+
+_INTERIOR_GAP = 64 * CHUNK_SIZE
+"""Largest gap before received bytes that is read chunk by chunk: a burst
+cannot be stopped early, so filling it would resend up to 2000 chunks."""
 
 
 class VerificationError(FlockwaveError):
@@ -181,24 +187,82 @@ def reuse_verified(local: Path, remote_size: int) -> dict[str, object] | None:
     return {**receipt, "reused": True}
 
 
-async def _fill(ftp: FTPClient, part: PartialFile, progress: FileProgress) -> None:
+async def _fill(ftp: FTPClient, part: PartialFile, on_data: Callable[[], None]) -> None:
+    def sink(offset: int, data: bytes) -> None:
+        part.write(offset, data)
+        on_data()
+
     stalls = 0
+    interrupted = False
     while gaps := part.coverage.gaps(part.size):
         before = part.coverage.covered
         start, end = gaps[0]
-        if end - start <= _SMALL_GAP:
-            for offset in range(start, end, CHUNK_SIZE):
-                data = await ftp.read(offset, min(CHUNK_SIZE, end - offset))
+        small = end - start <= (_INTERIOR_GAP if end < part.size else _SMALL_GAP)
+        if small or interrupted:
+            # After a burst went quiet the flight controller may still be
+            # sending it. A read waits behind it, and its retries are answered
+            # from cache, where a new burst would queue up another 2000 chunks.
+            stop = end if small else start + CHUNK_SIZE
+            for offset in range(start, stop, CHUNK_SIZE):
+                try:
+                    data = await ftp.read(offset, min(CHUNK_SIZE, end - offset))
+                except trio.TooSlowError:
+                    raise trio.TooSlowError(
+                        f"transfer stalled at byte {offset}"
+                    ) from None
                 if not data:
                     raise VerificationError(f"file ended early at byte {offset}")
-                part.write(offset, data)
+                sink(offset, data)
+            interrupted = False
         else:
-            await ftp.burst(start, part.write)
+            interrupted = not await ftp.burst(start, sink)
         await trio.to_thread.run_sync(part.checkpoint)
-        progress.received(part.coverage.covered)
         stalls = 0 if part.coverage.covered > before else stalls + 1
         if stalls >= _STALLED_PASSES:
             raise trio.TooSlowError(f"transfer stalled at byte {start}")
+
+
+class Source(Protocol):
+    """Where the bytes of one remote file come from."""
+
+    method: str
+
+    async def open(self) -> int:
+        """Returns the size of the file to read."""
+        ...
+
+    async def fill(self, part: PartialFile, on_data: Callable[[], None]) -> None:
+        """Fills the gaps of ``part``, calling ``on_data`` after each write."""
+        ...
+
+    async def close(self) -> None: ...
+
+
+class BurstSource:
+    """MAVFTP burst reads of the file opened in the client's session."""
+
+    method = "mavftp"
+
+    def __init__(self, ftp: FTPClient, remote: str):
+        self._ftp = ftp
+        self._remote = remote
+
+    async def open(self) -> int:
+        return await self._ftp.open_read(self._remote)
+
+    async def fill(self, part: PartialFile, on_data: Callable[[], None]) -> None:
+        await _fill(self._ftp, part, on_data)
+
+    async def close(self) -> None:
+        await self._ftp.terminate()
+
+
+async def _close(source: Source) -> None:
+    with trio.CancelScope(shield=True), trio.move_on_after(5):
+        try:
+            await source.close()
+        except FTPError:
+            pass
 
 
 async def fetch_file(
@@ -206,31 +270,38 @@ async def fetch_file(
     remote: str,
     local: Path,
     progress: FileProgress,
+    source: Source | None = None,
 ) -> dict[str, object]:
     """Downloads one closed file and publishes it only after both checks pass.
 
-    The remote whole-file CRC32 must equal the local one; the receipt records
-    the SHA-256 of the published bytes.
+    The bytes come from ``source`` (MAVFTP bursts by default). The flight
+    controller's whole-file CRC32 of ``remote`` must equal the local one; the
+    receipt records the SHA-256 of the published bytes.
     """
-    size = await ftp.open_read(remote)
-    reused = await trio.to_thread.run_sync(reuse_verified, local, size)
+    source = source or BurstSource(ftp, remote)
+    size = await source.open()
+    try:
+        reused = await trio.to_thread.run_sync(reuse_verified, local, size)
+    except BaseException:
+        await _close(source)
+        raise
     if reused is not None:
-        with trio.CancelScope(shield=True), trio.move_on_after(5):
-            await ftp.terminate()
+        await _close(source)
         progress.begin_file(local.name, size)
         return reused
 
-    started = monotonic()
+    started = trio.current_time()
     part = PartialFile(local.with_name(local.name + ".part"), size)
     progress.begin_file(local.name, part.coverage.covered)
     try:
         try:
-            await _fill(ftp, part, progress)
+            await source.fill(part, lambda: progress.received(part.coverage.covered))
         finally:
             with trio.CancelScope(shield=True):
                 await trio.to_thread.run_sync(part.checkpoint)
-                with trio.move_on_after(5):
-                    await ftp.terminate()
+            await _close(source)
+        fetched_s = trio.current_time() - started
+        fetched = part.coverage.covered - part.resumed_bytes
         progress.verifying()
         remote_crc = await ftp.crc32(remote, 60 + size / _CRC_BYTES_PER_SECOND)
         local_crc, sha256 = await trio.to_thread.run_sync(digest, part.path)
@@ -246,8 +317,11 @@ async def fetch_file(
             "bytes": size,
             "sha256": sha256,
             "remote_crc32": f"{remote_crc:08x}",
+            "method": source.method,
             "resumed_from_bytes": part.resumed_bytes,
-            "transfer_s": round(monotonic() - started, 3),
+            "fetch_s": round(fetched_s, 3),
+            "rate_Bps": round(fetched / fetched_s) if fetched_s > 0 else None,
+            "transfer_s": round(trio.current_time() - started, 3),
             "verified_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         write_json(local.with_name(local.name + ".json"), receipt)

@@ -361,6 +361,42 @@ async def test_lock_warns_at_the_range_checks_two_levels(
     assert body["result"] == "locked"
 
 
+@pytest.mark.parametrize(
+    "readings",
+    [{"rdev2": -0.25}, {"rdev": 0.1, "rdev2": -0.25}, {"rdev": 0.25, "rdev2": -0.1}],
+)
+async def test_the_worse_range_drives_survey_lock_and_verify(
+    dialect, builder, hub, readings
+):
+    ext, _ = await _positioned(dialect)
+    await anchors_report(ext, [203], **readings)
+    assert ext._stats[203]["rangeDeviation2M"] == readings["rdev2"]
+    survey = await _survey(ext, builder, hub)
+    assert survey["rangeDanger"] == survey["rangeDeviation"] == [203]
+    warnings = (await _lock(ext, builder, hub, "status"))["warnings"]
+    assert [w["code"] for w in warnings] == ["range-deviation-danger"]
+    assert "25 cm" in warnings[0]["detail"]
+    assert (await _rule(ext, "anchors"))["detail"] == warnings[0]["detail"]
+
+    await anchors_report(ext, [203], moved=1.0, rdev2=0.08)
+    survey = await _survey(ext, builder, hub)
+    assert survey["rangeDanger"] == survey["rangeDeviation"] == []
+
+
+async def test_the_primary_initiator_can_report_a_range_to_the_second(dialect):
+    ext, devices = await _positioned(dialect)
+    set_fake_param(devices[201], "UWB_INIT2_MAC", 2, "uint16")
+    await ext.get_param_list(201)
+    await anchors_report(ext, [202, 203, 204], rdev=0.01)
+    assert (
+        "range not checked: RTLS anchor A0" in (await _rule(ext, "anchors"))["detail"]
+    )
+    await anchors_report(ext, [201], rdev2=0.01)
+    assert "every anchor" in (await _rule(ext, "anchors"))["detail"]
+    await anchors_report(ext, [201], rdev2=-0.25)
+    assert (await _rule(ext, "anchors"))["status"] == "fail"
+
+
 async def test_a_surveyed_cell_locks_without_a_warning(dialect, builder, hub):
     ext, _ = await _positioned(dialect)
     await anchors_report(ext, [202], rdev=0.08)

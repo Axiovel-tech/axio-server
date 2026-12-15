@@ -45,7 +45,7 @@ __all__ = (
     "survey_warnings",
 )
 
-#: an anchor warns while the range to its stored initiator is farther than
+#: an anchor warns while the range to either initiator is farther than
 #: this from the one its survey measured, metres, either sign. The firmware's
 #: own bound (rtls-link-zephyr ``docs/reference/anchor-health.md``, "Range
 #: check"), which its ring shows.
@@ -125,8 +125,8 @@ class _Anchor:
     #: the flag of the position it stores
     planar: bool
     range_deviation_m: Optional[float]
-    #: the initiator has no range check: it is the one ranged to
-    initiator: bool
+    #: In a single-initiator cell A0 has no peer to range to.
+    expects_range: bool
 
     @property
     def deviates(self) -> bool:
@@ -135,6 +135,15 @@ class _Anchor:
     @property
     def deviates_far(self) -> bool:
         return range_level(self.range_deviation_m) == "danger"
+
+
+def _worst_deviation(stats: Mapping[str, Any]) -> Optional[float]:
+    """The signed reading farthest from its survey reference, if any."""
+    first = stats.get("rangeDeviationM")
+    second = stats.get("rangeDeviation2M")
+    if first is None or (second is not None and abs(second) > abs(first)):
+        return second
+    return first
 
 
 def range_level(deviation: Optional[float]) -> Optional[str]:
@@ -166,6 +175,8 @@ class _Tag:
 
 
 def _anchors(ext: "RtlsExtension", views: Sequence["AnchorView"]) -> list[_Anchor]:
+    from .extension import _decoded_device_params
+
     devices = ext._protocol.devices if ext._protocol else {}
     anchors = []
     for view in views:
@@ -173,7 +184,10 @@ def _anchors(ext: "RtlsExtension", views: Sequence["AnchorView"]) -> list[_Ancho
         if not view["online"] or device is None:
             continue
         stats = view["stats"]
-        stored = stored_location(device)
+        params = _decoded_device_params(
+            device, (anchor_location.PARAM, "UWB_INIT2_MAC")
+        )
+        stored = location_from_params(params)
         advertised = stats.get("surveyId")
         survey_id = advertised
         if advertised is None and stats.get("cellConfig") is None and stored:
@@ -185,8 +199,10 @@ def _anchors(ext: "RtlsExtension", views: Sequence["AnchorView"]) -> list[_Ancho
                 survey_id,
                 advertised is not None,
                 stored is not None and stored.location.planar,
-                stats.get("rangeDeviationM"),
-                view["role"] == "anchor-initiator",
+                _worst_deviation(stats),
+                view["role"] != "anchor-initiator"
+                or bool(params.get("UWB_INIT2_MAC"))
+                or "rangeDeviation2M" in stats,
             )
         )
     return anchors
@@ -199,7 +215,7 @@ def survey_inputs(stats: Mapping[str, Any]) -> tuple[Any, ...]:
     return (
         stats.get("surveyId"),
         stats.get("cellConfig") is None,
-        range_level(stats.get("rangeDeviationM")),
+        range_level(_worst_deviation(stats)),
         stats.get("anchorsExcluded"),
         table and [entry for entry in table if entry["state"] != IN_USE],
         stats.get("sleeping"),
@@ -383,8 +399,8 @@ def anchors_rule(
 ) -> dict[str, Any]:
     """The X-RTLS-VERIFY ``anchors`` rule: a warning while an anchor's range
     check warns, at either level, or a tag's live ranges drifted from the
-    advertised positions. Without a problem it names the responders that
-    report no range check, and is ``skipped`` when none reports one."""
+    advertised positions. Without a problem it names the anchors that should
+    report a range but do not, and is ``skipped`` when none reports one."""
     problems = []
     anchors = _anchors(ext, views)
     for anchor in anchors:
@@ -397,9 +413,9 @@ def anchors_rule(
                 f"tag {tag.system_id}: live ranges are {drift * 100:.0f} cm off "
                 "the surveyed positions"
             )
-    responders = [a for a in anchors if not a.initiator]
-    unchecked = [a.name for a in responders if a.range_deviation_m is None]
-    if len(unchecked) == len(responders):
+    expected = [a for a in anchors if a.expects_range]
+    unchecked = [a.name for a in expected if a.range_deviation_m is None]
+    if len(unchecked) == len(expected):
         ok = "no anchor reports its range check"
     elif unchecked:
         ok = f"range not checked: {', '.join(unchecked)}"
@@ -407,6 +423,6 @@ def anchors_rule(
         ok = "every anchor is on its surveyed range"
     ok += "; no tag sees its ranges drift"
     rule = _rule("anchors", "Anchor positions", "warning", problems, ok)
-    if not problems and len(unchecked) == len(responders):
+    if not problems and len(unchecked) == len(expected):
         rule["status"] = "skipped"
     return rule

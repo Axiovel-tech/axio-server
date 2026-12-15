@@ -68,3 +68,36 @@ def test_start_moves_are_accepted_before_the_point_of_no_return_and_after_the_en
 
     extension = show_starting_at(time() - 61, duration=60)
     extension._schedule_start(time() + 60)
+
+
+def test_a_show_drone_that_is_not_ready_only_warns_the_operator_once():
+    import logging
+
+    from flockwave.server.model.log import Severity
+
+    start_time = time() + 15
+    extension = show_starting_at(start_time)
+    extension._config.update_from_json(
+        {"start": {"authorized": True, "authorizationScope": "live"}}
+    )
+    messages = []
+    extension.log = logging.getLogger("test_ext_show_start_lock")
+    extension.app = SimpleNamespace(  # type: ignore[assignment]
+        request_to_send_SYS_MSG_message=lambda message, severity: messages.append(
+            (message, severity)
+        ),
+    )
+
+    extension._warn_start_not_ready("3: it is not connected")
+    extension._warn_start_not_ready("3: it is not connected")
+
+    config = extension._config
+    assert config.start_time_on_clock is not None
+    assert config.authorized_to_start
+    assert config.authorization_scope.value == "live"
+    assert messages == [
+        ("Not every drone of the show is ready: 3: it is not connected", Severity.WARNING)
+    ]
+
+    extension._warn_start_not_ready("4: the server does not know it")
+    assert len(messages) == 2
