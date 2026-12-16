@@ -214,10 +214,12 @@ EKF_POSITION_REJECTED_REPORTS = 2
 """Number of consecutive EKF_STATUS_REPORT messages with a position test ratio
 over the limit after which the position counts as lost."""
 
-POSITION_LOST_LANDING_TEXTS = ("position lost", "ekf variance")
+POSITION_LOST_LANDING_TEXTS = ("position lost", "position rejected", "ekf variance")
 """Beginnings of the STATUSTEXT messages (lowercase) with which an armed drone
 reports that it lands because it lost its position: AVCopter's position-loss
-landing and ArduCopter's EKF failsafe."""
+landing ("Position lost ...: landing" when the fixes stop, "Position rejected
+...: landing" when the EKF keeps rejecting them) and ArduCopter's EKF
+failsafe."""
 
 nan = float("nan")
 """"Not a number" constant, used in some MAVLink messages to indicate a default

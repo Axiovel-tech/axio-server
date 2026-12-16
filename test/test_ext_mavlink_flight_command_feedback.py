@@ -320,11 +320,19 @@ def test_a_disarmed_drone_has_no_position_error():
     assert POSITION_LOST not in receive(uav, armed=False, flags=0)
 
 
-def test_a_position_loss_landing_keeps_the_error_until_disarm():
+@pytest.mark.parametrize(
+    "text",
+    [
+        # the texts AVCopter's position_loss_check() sends
+        "Position lost 1090ms: landing",
+        "Position rejected 1000ms: landing",
+    ],
+)
+def test_a_position_loss_landing_keeps_the_error_until_disarm(text):
     _, uav, _, _ = make()
     receive(uav)
 
-    uav.notify_status_text("Position lost: landing", MAVSeverity.CRITICAL)
+    uav.notify_status_text(text, MAVSeverity.CRITICAL)
 
     assert POSITION_LOST in receive(uav)  # the EKF itself still looks fine
     assert POSITION_LOST not in receive(uav, armed=False)
