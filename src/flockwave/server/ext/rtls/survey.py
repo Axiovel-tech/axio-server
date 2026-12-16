@@ -48,14 +48,17 @@ from .survey_fit import (
     SurveyFitError,
     fit_survey,
     frame_refusal,
+    skip_refusal,
 )
 from .survey_group import Anchor, armed_refusal, block_ms, select_group, step_order
 from .survey_notify import Pulse, StatePusher
 from .survey_request import (
     Placement,
+    SkipPairs,
     frame_json,
     parse_frame,
     parse_placement,
+    parse_skip_pairs,
     parse_start,
     placement_json,
 )
@@ -99,8 +102,7 @@ class _Run:
     block_ms: int
     frame: Frame
     placement: Optional[Placement]
-    #: each anchor's ``moved`` latch when the run started
-    moved: dict[int, bool]
+    skip: SkipPairs
     #: each anchor's boot count and the uptime of its stat frames, as last
     #: seen; None while not reported
     booted: dict[int, tuple[Optional[int], Optional[int]]]
@@ -112,12 +114,10 @@ class _Run:
     commit: Optional[dict[str, Any]] = None
     #: what the commit of this fit wrote, while an anchor has yet to take it
     plan: Optional[Plan] = None
-    #: since the run started, an anchor newly reported ``moved``, and the
-    #: server lost an anchor
-    moved_since: bool = False
+    #: since the run started, the server lost an anchor
     lost: bool = False
-    #: the anchors that booted again since the run started: the motion
-    #: latch of such an anchor is new and says nothing of the time it was off
+    #: the anchors that booted again since the run started: such an anchor
+    #: may have been carried away while it was off
     rebooted: set[int] = field(default_factory=set)
     cancelled: bool = False
     scope: trio.CancelScope = field(default_factory=trio.CancelScope)
@@ -195,6 +195,7 @@ class Survey:
             "commit": None,
             "frame": None,
             "placement": None,
+            "skipPairs": [],
         }
         run = self._run
         if run is None:
@@ -206,6 +207,7 @@ class Survey:
             "commit": copy.deepcopy(run.commit),
             "frame": frame_json(run.frame),
             "placement": placement_json(run.placement),
+            "skipPairs": [list(pair) for pair in run.skip],
         }
         if self.state == "measuring":
             state["initiator"] = run.order[run.step - 1].system_id
@@ -233,9 +235,7 @@ class Survey:
 
     def on_stats(self, system_id: int, stats: dict[str, Any]) -> None:
         run = self._run
-        if run is not None and system_id in run.moved:
-            if stats.get("moved") and not run.moved[system_id]:
-                run.moved_since = True
+        if run is not None and system_id in run.booted:
             if (stats.get("rangingRateHz") or 0) > 0:
                 run.returned.add(system_id)
             boots, uptime = run.booted[system_id]
@@ -262,7 +262,7 @@ class Survey:
         return stats.get("bootCount"), getattr(device, "stats_time_boot_ms", None)
 
     def on_lost(self, system_id: int) -> None:
-        if self._run is not None and system_id in self._run.moved:
+        if self._run is not None and system_id in self._run.booted:
             self._run.lost = True
 
     # ---- the actions ----
@@ -273,6 +273,7 @@ class Survey:
     async def start(self, body: dict[str, Any]) -> _Answer:
         requested, rounds, raw_frame = parse_start(body)
         placement = parse_placement(body.get("placement"))
+        skip = parse_skip_pairs(body.get("skipPairs"))
         ext = self._ext
         nursery = ext._nursery
         if self.running:
@@ -292,7 +293,7 @@ class Survey:
             frame = parse_frame(raw_frame, ids)
         except SurveyFitError as ex:
             return "refused", str(ex)
-        reason = frame_refusal(frame, ids)
+        reason = frame_refusal(frame, ids) or skip_refusal(skip, ids)
         if reason is not None:
             return "refused", reason
         run = self._run = _Run(
@@ -302,10 +303,7 @@ class Survey:
             block_ms=block_ms(ext, anchors),
             frame=frame,
             placement=placement,
-            moved={
-                system_id: bool((ext._fresh_stats(system_id) or {}).get("moved"))
-                for system_id in ids
-            },
+            skip=skip,
             booted={
                 system_id: self._boot_marks(
                     system_id, ext._fresh_stats(system_id) or {}
@@ -339,14 +337,17 @@ class Survey:
         if run is None or self.state != "ready":
             return "refused", "There is no measurement to fit"
         placement = parse_placement(body.get("placement"))
+        skip = run.skip
+        if body.get("skipPairs") is not None:
+            skip = parse_skip_pairs(body["skipPairs"])
         try:
             frame = run.frame
             if body.get("frame") is not None:
                 frame = parse_frame(body["frame"], run.ids)
-            fit = self._fitted(run, frame, placement)
+            fit = self._fitted(run, frame, placement, skip)
         except SurveyFitError as ex:
             return "refused", str(ex)
-        run.frame, run.placement, run.fit = frame, placement, fit
+        run.frame, run.placement, run.skip, run.fit = frame, placement, skip, fit
         run.commit = run.plan = self.reason = None
         self._notify()
         return "fitted", None
@@ -396,7 +397,6 @@ class Survey:
             self._ext,
             run.anchors,
             fit,
-            moved=run.moved_since,
             lost=run.lost,
             rebooted=[a.name for a in run.anchors if a.system_id in run.rebooted],
             retry=run.plan is not None,
@@ -448,7 +448,7 @@ class Survey:
             if failure is None and not run.cancelled:
                 await read_stored(self._ext, run.ids, fresh=False)
                 try:
-                    run.fit = self._fitted(run, run.frame, run.placement)
+                    run.fit = self._fitted(run, run.frame, run.placement, run.skip)
                 except SurveyFitError as ex:
                     failure = str(ex)
         except Exception as ex:
@@ -537,7 +537,11 @@ class Survey:
                 await self._changed.wait()
 
     def _fitted(
-        self, run: _Run, frame: Frame, placement: Optional[Placement]
+        self,
+        run: _Run,
+        frame: Frame,
+        placement: Optional[Placement],
+        skip: SkipPairs,
     ) -> SurveyFit:
         return fit_survey(
             run.ids,
@@ -545,6 +549,7 @@ class Survey:
             frame,
             placement=placement,
             stored=stored_positions(self._ext, run.ids),
+            skip=skip,
         )
 
 
