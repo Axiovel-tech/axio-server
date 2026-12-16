@@ -1126,7 +1126,12 @@ class MAVLinkNetwork:
 
         uav = self._find_uav_from_message(message, address)
         if uav:
-            uav.notify_status_text(text, message.severity)
+            uav.notify_status_text(
+                text,
+                message.severity,
+                chunk_id=getattr(message, "id", 0) or 0,
+                chunk_seq=getattr(message, "chunk_seq", 0) or 0,
+            )
         if uav and uav._autopilot.is_prearm_error_message(text):
             uav.notify_prearm_failure(uav._autopilot.process_prearm_error_message(text))
             if not self._statustext_targets.log_prearm:

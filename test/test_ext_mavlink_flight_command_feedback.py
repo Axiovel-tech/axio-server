@@ -271,6 +271,35 @@ async def test_a_broadcast_hold_refused_without_position_says_why():
     assert "Brake failed: requires position" in str(error.value)
 
 
+async def test_a_reason_sent_in_chunks_is_joined():
+    driver, uav, _, _ = make(ack=MAVResult.FAILED)
+    first = "Mode change to Brake failed: GCS entry disabled (F"
+    assert len(first) == 50
+
+    async def explain():
+        await trio.sleep(0.05)
+        uav.notify_status_text(first, 4, chunk_id=7, chunk_seq=0)
+        await trio.sleep(0.05)
+        uav.notify_status_text("LTMODE_GCSBLOCK)", 4, chunk_id=7, chunk_seq=1)
+
+    async with trio.open_nursery() as nursery:
+        nursery.start_soon(explain)
+        with pytest.raises(RuntimeError) as error:
+            await driver.send_return_to_home_signal([uav])[uav]
+
+    assert str(error.value).endswith(
+        "(Mode change to Brake failed: GCS entry disabled (FLTMODE_GCSBLOCK))"
+    )
+
+
+async def test_chunks_of_another_text_are_not_joined():
+    _, uav, _, _ = make()
+    uav.notify_status_text("x" * 50, 4, chunk_id=7, chunk_seq=0)
+    uav.notify_status_text("tail of text 8", 4, chunk_id=8, chunk_seq=1)
+
+    assert uav._last_warning_text_since(0) == "tail of text 8"
+
+
 async def test_a_refusal_without_a_reason_keeps_its_message():
     driver, uav, _, _ = make(ack=MAVResult.FAILED)
     uav.notify_status_text("Informational only", MAVSeverity.INFO)
