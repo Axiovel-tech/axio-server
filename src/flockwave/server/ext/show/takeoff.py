@@ -238,6 +238,17 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
     _start_agreement_due: list[float]
     """Leads of `start_agreement_leads` not checked yet for that start."""
 
+    _start_agreement_since: float = 0
+    """When the start that the agreement checks are run for was first sent to
+    the UAVs as an authorized start, on the clock of the event loop."""
+
+    start_agreement_settle: float = 2.5
+    """Number of seconds that the UAVs get to report an authorized start back
+    before they are checked against it. The start reaches them in a broadcast
+    sent once per second and they report it in their next status, so a check
+    in the moment the start is authorized or moved finds every UAV different.
+    """
+
     start_agreement_leads: tuple[float, ...] = (15, 5)
     """Numbers of seconds before the takeoff when the UAVs are checked for a
     start that differs from the desired one: once before the drones commit
@@ -354,10 +365,14 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
     def _check_start_agreement_if_due(
         self, config: TakeoffConfiguration, takeoff_time: float
     ) -> None:
+        now = current_time()
         start = self._start_agreement_start
         if start is None or abs(takeoff_time - start) >= 1:
             self._start_agreement_start = takeoff_time
             self._start_agreement_due = sorted(self.start_agreement_leads)
+            self._start_agreement_since = now
+        if now - self._start_agreement_since < self.start_agreement_settle:
+            return
         lead = takeoff_time - time()
         passed = [due for due in self._start_agreement_due if lead <= due]
         if passed:
@@ -451,6 +466,9 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
                         and takeoff_config.is_takeoff_in_the_future
                     ):
                         self._check_start_agreement_if_due(takeoff_config, takeoff_time)
+                    else:
+                        # A start authorized again is a new start to the UAVs
+                        self._start_agreement_start = None
 
                     # First we scan the _uavs array and find all UAVs that need to
                     # be configured. The actual configuration will take place in a

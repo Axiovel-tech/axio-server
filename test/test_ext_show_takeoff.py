@@ -604,23 +604,62 @@ async def test_scheduled_takeoff_manager_checks_start_agreement_once_before_star
 
     start_time = time() + max(manager.start_agreement_leads) - 1
     manager.notify_start_time_changed(start_time)
-    await sleep(2)
+    await sleep(5)
     assert checked == [(start_time, 15)]
 
     # Moved by a few milliseconds (timecode re-anchored): the same start
     manager.notify_start_time_changed(start_time + 0.005)
-    await sleep(2)
+    await sleep(5)
     assert len(checked) == 1
 
     # Moved by seconds: a new start, checked again
     manager.notify_start_time_changed(start_time - 3)
-    await sleep(2)
+    await sleep(5)
     assert checked == [(start_time, 15), (start_time - 3, 15)]
 
     # The same start again after the drones commit, at 5 s
     manager.notify_start_time_changed(start_time - 10)
-    await sleep(2)
+    await sleep(5)
     assert checked[-1] == (start_time - 10, 5)
     manager.notify_start_time_changed(start_time - 10.005)
-    await sleep(2)
+    await sleep(5)
     assert len(checked) == 3
+
+
+async def test_scheduled_takeoff_manager_lets_the_drones_report_a_new_start(
+    manager: MockScheduledTakeoffManager,
+    config: DroneShowConfiguration,
+    nursery,
+    autojump_clock,
+):
+    """A start set closer than the first check is due at once, in the moment
+    it is broadcast: the drones cannot have reported it back yet."""
+    checked: list[tuple[float | None, float]] = []
+    manager.check_start_agreement = lambda config, lead: checked.append(  # type: ignore[method-assign]
+        (config.takeoff_time, lead)
+    )
+
+    await nursery.start(manager.run)
+
+    start_time = time() + max(manager.start_agreement_leads)
+    manager.notify_start_time_changed(start_time)
+    await sleep(manager.start_agreement_settle)
+    assert checked == []
+    await sleep(2)
+    assert checked == [(start_time, 15)]
+
+    # Revoked and authorized again: a new start for the drones, which get the
+    # same time to report it
+    config.update_from_json(
+        {"start": {"authorized": False, "authorizationScope": "none"}}
+    )
+    manager.notify_config_changed(config)
+    await sleep(2)
+    config.update_from_json(
+        {"start": {"authorized": True, "authorizationScope": "live"}}
+    )
+    manager.notify_config_changed(config)
+    await sleep(manager.start_agreement_settle)
+    assert len(checked) == 1
+    await sleep(2)
+    assert checked == [(start_time, 15), (start_time, 15)]
