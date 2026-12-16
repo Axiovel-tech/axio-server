@@ -876,6 +876,7 @@ class MAVLinkNetwork:
             "DATA96": self._handle_message_data,
             "FENCE_STATUS": nop,
             "FILE_TRANSFER_PROTOCOL": nop,
+            "EKF_STATUS_REPORT": self._handle_message_ekf_status_report,
             "EXTENDED_SYS_STATE": self._handle_message_extended_sys_state,
             "GLOBAL_POSITION_INT": self._handle_message_global_position_int,
             "GPS_GLOBAL_ORIGIN": nop,
@@ -1124,6 +1125,8 @@ class MAVLinkNetwork:
             return
 
         uav = self._find_uav_from_message(message, address)
+        if uav:
+            uav.notify_status_text(text, message.severity)
         if uav and uav._autopilot.is_prearm_error_message(text):
             uav.notify_prearm_failure(uav._autopilot.process_prearm_error_message(text))
             if not self._statustext_targets.log_prearm:
@@ -1143,6 +1146,14 @@ class MAVLinkNetwork:
                 text,
                 severity=flockwave_severity_from_mavlink_severity(message.severity),
             )
+
+    def _handle_message_ekf_status_report(
+        self, message: MAVLinkMessage, *, connection_id: str, address: Any
+    ):
+        """Handles an incoming ArduPilot EKF_STATUS_REPORT message."""
+        uav = self._find_uav_from_message(message, address)
+        if uav:
+            uav.handle_message_ekf_status_report(message)
 
     def _handle_message_sys_status(
         self, message: MAVLinkMessage, *, connection_id: str, address: Any
