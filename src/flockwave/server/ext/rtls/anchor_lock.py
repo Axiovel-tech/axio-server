@@ -123,6 +123,14 @@ def lock_warnings(views: list[AnchorView]) -> list[LockWarning]:
                     f"{name}: battery below its warning level",
                 )
             )
+        if stats.get("packDraining"):
+            warnings.append(
+                _warning(
+                    "pack-draining",
+                    system_id,
+                    f"{name}: the adapter is not powering it; its pack is draining",
+                )
+            )
         if stats.get("radioRestarts"):
             restarts = stats["radioRestarts"]
             warnings.append(

@@ -86,7 +86,8 @@ async def set_anchor_sleep(
 def _refusal(ext: "RtlsExtension", system_id: int, sleeping: bool) -> str:
     """Why an anchor refused a sleep/wake request, from its fresh stats. The
     ack carries no reason: the pack is named only when it can be the reason,
-    a wake of an anchor running from it with a low or missing voltage."""
+    a wake of an anchor running from it (also behind an adapter that does not
+    carry the board) with a low or missing voltage."""
     stats = ext._fresh_stats(system_id) or {}
     state = stats.get("powerState")
     if state == "off":
@@ -96,7 +97,7 @@ def _refusal(ext: "RtlsExtension", system_id: int, sleeping: bool) -> str:
     if (
         not sleeping
         and state in ("asleep", "standby")
-        and stats.get("powerInput") == "battery"
+        and (stats.get("powerInput") == "battery" or stats.get("packDraining"))
         and pack_low
     ):
         return (

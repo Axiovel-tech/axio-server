@@ -115,11 +115,17 @@ async def test_lock_warnings(dialect, builder, hub):
 
     ext, _ = await _cell(dialect)
     await ext._on_stats(201, HEALTHY_A0, time.monotonic())
-    await ext._on_stats(202, {**HEALTHY_A1, "rnghz": 0.0, "lowbat": 2.0}, 0.0)
+    await ext._on_stats(
+        202, {**HEALTHY_A1, "rnghz": 0.0, "lowbat": 2.0, "drain": 1.0}, 0.0
+    )
     body = await _lock(ext, builder, hub, action="status")
     assert [(w["code"], w["detail"]) for w in body["warnings"]] == [
         ("a0-not-heard", "RTLS anchor 202 does not hear A0"),
         ("low-battery", "RTLS anchor 202: low battery"),
+        (
+            "pack-draining",
+            "RTLS anchor 202: the adapter is not powering it; its pack is draining",
+        ),
     ]
     ext._expire_devices(time.monotonic() + 1000)
     body = await _lock(ext, builder, hub, action="status")
