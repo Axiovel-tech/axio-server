@@ -96,10 +96,16 @@ enables it.
 - **Sleep is a parameter write.** On a tag the firmware may undo it: `SLEEP`
   is written back to `0` while the drone's autopilot is armed or not
   confirmed disarmed, and the server reads it back after a settle delay to
-  report the refusal. An anchor answers in the write's acknowledgement
-  (`PARAM_ACK_FAILED` for a request it would not act on now); the server
-  returns that answer without waiting, and the anchor's `powerState` shows
-  the transition and whether it is asleep. A woken board reboots.
+  report the refusal. An anchor acknowledges the request before rebooting.
+  The server sends anchor sleep once and retries an unanswered unicast wake
+  every 1.5 s for at most 15 s, respecting shorter caller deadlines. The
+  usual late-ack drain can add one second without sending another request.
+  An accepted write returns immediately. Watch `powerState` for the actual
+  transition. If the acceptance was lost, a retry can reach an operating
+  anchor that refuses a second start. A fresh change from asleep or standby
+  to operating at the same address confirms the wake in that case. The server
+  allows up to three more seconds for that report after an ambiguous result,
+  bounded by any explicit caller deadline. It sends no writes in that window.
 - **The anchor lock lives in the firmware.** A locked anchor (`LOCK=1`,
   reported as its `lock` stat) refuses every remote change itself. The
   server only writes `LOCK`, derives the cell's lock from the stats, and
@@ -173,7 +179,7 @@ enables it.
   the message handlers. Its exports (`devices()`, `get_param()`,
   `set_param()`, `set_sleep()`, `start_ota()`, `cluster_clock`, …) are the
   entry points for other extensions.
-- `anchor_sleep.py`: an anchor's sleep and wake, answered by the ack.
+- `anchor_sleep.py`: anchor sleep, wake retries and confirmation.
 - `anchor_lock.py`: `X-RTLS-LOCK`, the lock state derived from the stats
   and the show gate.
 - `cell_settings.py`: `X-RTLS-CELL`, the per-device cell-settings state,

@@ -69,7 +69,6 @@ from .anchor_lock import (
     show_gate,
 )
 from .anchor_sleep import (
-    ANCHOR_WRITE_TIMEOUT,
     lacks_param,
     set_anchor_sleep,
     sleep_error,
@@ -967,10 +966,10 @@ class RtlsExtension(Extension):
     ) -> dict[str, Any]:
         """Puts a device to sleep (``sleeping=True``) or wakes it through
         the ``SLEEP`` parameter: a tag as :meth:`_set_tag_sleep` describes,
-        verified; an anchor as :func:`.anchor_sleep.set_anchor_sleep` does,
-        answered by the write's acknowledgement. ``timeout`` defaults per
-        role. A device whose role cannot be established is not
-        commanded.
+        verified. Anchors acknowledge the write, or confirm a lost wake
+        acknowledgement through their power state. See
+        :func:`.anchor_sleep.set_anchor_sleep`. The default timeout depends
+        on the role. A device whose role cannot be established is skipped.
 
         Returns ``{"requested", "accepted", "sleeping", "detail"}``.
         Raises KeyError for unknown devices and trio.TooSlowError on
@@ -984,12 +983,7 @@ class RtlsExtension(Extension):
                 f"Device {system_id}: role unknown (UWB_ROLE not read); not commanded",
             )
         if role in ANCHOR_ROLES:
-            result = await set_anchor_sleep(
-                self,
-                system_id,
-                sleeping,
-                timeout=ANCHOR_WRITE_TIMEOUT if timeout is None else timeout,
-            )
+            result = await set_anchor_sleep(self, system_id, sleeping, timeout=timeout)
             return {**result, **self._refusal_detail(system_id, result["accepted"])}
         return await self._set_tag_sleep(
             system_id,
