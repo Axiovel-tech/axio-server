@@ -177,6 +177,26 @@ class MAVMessageType(IntEnum):
     EXTENDED_SYS_STATE = 245
     MAG_CAL_PROGRESS = 191  # ArduPilot-specific
     MAG_CAL_REPORT = 192
+    EKF_STATUS_REPORT = 193  # ArduPilot-specific
+
+
+class EKFStatusFlags(IntFlag):
+    """Replica of the ArduPilot-specific `EKF_STATUS_FLAGS` enum of the
+    MAVLink protocol, as sent in `EKF_STATUS_REPORT`.
+    """
+
+    ATTITUDE = 1
+    VELOCITY_HORIZ = 2
+    VELOCITY_VERT = 4
+    POS_HORIZ_REL = 8
+    POS_HORIZ_ABS = 16
+    POS_VERT_ABS = 32
+    POS_VERT_AGL = 64
+    CONST_POS_MODE = 128
+    PRED_POS_HORIZ_REL = 256
+    PRED_POS_HORIZ_ABS = 512
+    UNINITIALIZED = 1024
+    GPS_GLITCHING = 32768
 
 
 class MAVLandedState(IntEnum):
