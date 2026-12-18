@@ -136,6 +136,14 @@ async def test_an_accepted_write_answers_from_the_ack(
             "wake refused by the anchor: its pack is low or has no fresh "
             "voltage reading",
         ),
+        # on PoE, but the adapter does not carry the board
+        (
+            "standby",
+            False,
+            {"pwrin": 5, "vbat": 3.25, "lowbat": 1, "drain": 1},
+            "wake refused by the anchor: its pack is low or has no fresh "
+            "voltage reading (last 3.25 V)",
+        ),
         # the pack cannot be the reason: on PoE (a second wake while the
         # first one's reboot is pending), or a healthy pack
         (
