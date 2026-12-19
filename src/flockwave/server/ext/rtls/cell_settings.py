@@ -150,12 +150,16 @@ def _not_ok(ext: "RtlsExtension") -> list[tuple[Optional[int], str]]:
     count = reference.params.get("UWB_AN_COUNT", 0)
     if count > REFILL_MAX_ANCHOR_TABLE:
         return [(None, "A0's anchor table is too large")]
+    seen = set()
     for index in range(count):
         mac = reference.params.get(f"UWB_AN{index}_MAC")
         if not mac:
             found.append((None, f"A0's anchor table is missing row {index}"))
+        elif mac in seen:
+            found.append((None, f"A0's anchor table repeats an address at row {index}"))
         elif mac not in present:
             found.append((None, f"A{index} is missing from the cell"))
+        seen.add(mac)
     for member in members:
         state, detail = _state(member, reference)
         if state != "ok":

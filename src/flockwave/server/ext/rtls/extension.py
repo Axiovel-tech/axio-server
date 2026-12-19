@@ -2676,32 +2676,19 @@ def _anchor_index_for_device(params: dict[str, Any]) -> int | None:
 def _missing_identity_param_names(
     params: dict[str, Any], role: str | None
 ) -> list[str]:
-    # A0's block, slots and slot length make the cell's rate (cell_settings.py)
-    rate = A0_RATE_PARAMS if role == "anchor-initiator" else ()
-    missing: list[str] = [name for name in rate if name not in params]
+    """Request absent fields only. An inconsistent but complete table
+    needs a configuration change and should never be polled forever."""
     if role in ANCHOR_ROLES:
-        missing.extend(key for key in SECONDARIES if key not in params)
-    if role == "anchor-initiator" and _anchor_index_for_device(params) is not None:
-        missing.extend(_missing_anchor_table_names(params))
-    return missing + _missing_naming_param_names(params, role)
-
-
-def _missing_naming_param_names(params: dict[str, Any], role: str | None) -> list[str]:
-    """The identity params a device's snapshot must gain before its name
-    (anchor A-index) or its frame (tag) can resolve — an empty list when
-    nothing needs re-requesting.
-
-    Missing means absent from the snapshot, never present-but-mismatched:
-    an anchor with a complete MAC table that simply does not contain its
-    own UWB_MAC yields an empty list (a real configuration state that must
-    not be re-polled forever)."""
-    if role in ("anchor-initiator", "anchor-responder"):
-        if _anchor_index_for_device(params) is not None:
-            return []  # A-index already resolves
-        missing: list[str] = [
-            name for name in ("UWB_MAC", "UWB_AN_COUNT") if name not in params
-        ]
-        missing.extend(_missing_anchor_table_names(params))
+        primary = role == "anchor-initiator"
+        rate = A0_RATE_PARAMS if primary else ()
+        keys = (*rate, *SECONDARIES, "UWB_MAC", "UWB_AN_COUNT")
+        missing: list[str] = [key for key in keys if key not in params]
+        # A0 names the whole cell. Once a responder's own row is known,
+        # readiness still needs its primary, but no other rows.
+        if primary or _anchor_index_for_device(params) is None:
+            missing.extend(_missing_anchor_table_names(params))
+        elif "UWB_AN0_MAC" not in params:
+            missing.append("UWB_AN0_MAC")
         return missing
     if role == "tag":
         return [name for name in TAG_IDENTITY_PARAMS if name not in params]

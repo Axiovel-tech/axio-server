@@ -55,6 +55,8 @@ def _initiators(
             return None
         # A legacy device with no anchor table has no configured links.
         return (first,) if "UWB_AN_COUNT" in params else ()
+    if not params.get("UWB_AN_COUNT"):
+        return None
     leaders = [first, *(params[key] for key in SECONDARIES)]
     while leaders[-1] == 0:
         leaders.pop()
@@ -106,7 +108,12 @@ def link_problems(
     for sid, p in params.items():
         name = names[sid]
         leaders = schedules[sid]
-        if leaders is None:
+        # A survey can still measure and confirm the participating A0
+        # when the stored reference is unreadable. Fleet preflight must
+        # also know which primary this anchor is configured to follow.
+        if leaders is None or (
+            after is None and "UWB_AN_COUNT" in p and "UWB_AN0_MAC" not in p
+        ):
             problems[sid] = f"{name} has an invalid or incomplete initiator list"
             continue
         if reference is None:

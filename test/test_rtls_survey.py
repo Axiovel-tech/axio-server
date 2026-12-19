@@ -771,6 +771,28 @@ async def test_preflight_sees_a_missing_responder_and_inconsistent_schedules(
     assert "A1 has inconsistent initiators" in cell_rule(ext)["detail"]
 
 
+async def test_partial_or_duplicate_table_cannot_hide_a_responder(dialect, nursery):
+    cell = await survey_cell(dialect, nursery, leaders=(1, 3))
+    ext = cell.ext
+    devices = ext._protocol.devices
+    table = devices[201].params
+    devices.pop(204)
+    count = table.pop("UWB_AN_COUNT")
+    assert cell_rule(ext)["status"] == "fail"
+    table["UWB_AN_COUNT"] = count
+    table["UWB_AN3_MAC"] = table["UWB_AN2_MAC"]
+    assert cell_rule(ext)["status"] == "fail"
+
+
+async def test_unread_primary_on_a_named_responder_needs_a_refill(dialect, nursery):
+    cell = await survey_cell(dialect, nursery, leaders=(1, 3))
+    ext = cell.ext
+    device = ext._protocol.devices[202]
+    del device.params["UWB_AN0_MAC"]
+    assert cell_rule(ext)["status"] == "fail"
+    assert "UWB_AN0_MAC" in ext._missing_identity_params(device)
+
+
 async def test_survey_waits_for_a_secondary_even_with_a_healthy_rate(
     dialect, nursery, builder, hub, autojump_clock
 ):
