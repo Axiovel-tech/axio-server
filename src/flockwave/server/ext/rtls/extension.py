@@ -61,6 +61,7 @@ except ImportError:  # pragma: no cover
 from flockwave.server.ext.base import Extension
 from flockwave.server.registries.errors import RegistryFull
 
+from .anchor_links import SECONDARIES
 from .anchor_lock import (
     anchor_views,
     handle_lock_request,
@@ -666,6 +667,7 @@ class RtlsExtension(Extension):
             int(entry["peerMac"]): (float(entry["madM"]), int(entry["count"]), now)
             for entry in data.get("ranges", ())
         }
+        self._survey.on_ranges(system_id)
 
     async def _track_sleeping(
         self, system_id: int, sleeping: Optional[bool], now: float
@@ -2664,9 +2666,9 @@ def _anchor_index_for_device(params: dict[str, Any]) -> int | None:
 
     for index in range(max(0, count)):
         try:
-            if int(params.get(f"UWB_AN{index}_MAC")) == mac:
+            if int(params[f"UWB_AN{index}_MAC"]) == mac:
                 return index
-        except (TypeError, ValueError):
+        except (KeyError, TypeError, ValueError):
             continue
     return None
 
@@ -2676,7 +2678,11 @@ def _missing_identity_param_names(
 ) -> list[str]:
     # A0's block, slots and slot length make the cell's rate (cell_settings.py)
     rate = A0_RATE_PARAMS if role == "anchor-initiator" else ()
-    missing = [name for name in rate if name not in params]
+    missing: list[str] = [name for name in rate if name not in params]
+    if role in ANCHOR_ROLES:
+        missing.extend(key for key in SECONDARIES if key not in params)
+    if role == "anchor-initiator" and _anchor_index_for_device(params) is not None:
+        missing.extend(_missing_anchor_table_names(params))
     return missing + _missing_naming_param_names(params, role)
 
 
@@ -2692,7 +2698,9 @@ def _missing_naming_param_names(params: dict[str, Any], role: str | None) -> lis
     if role in ("anchor-initiator", "anchor-responder"):
         if _anchor_index_for_device(params) is not None:
             return []  # A-index already resolves
-        missing = [name for name in ("UWB_MAC", "UWB_AN_COUNT") if name not in params]
+        missing: list[str] = [
+            name for name in ("UWB_MAC", "UWB_AN_COUNT") if name not in params
+        ]
         missing.extend(_missing_anchor_table_names(params))
         return missing
     if role == "tag":

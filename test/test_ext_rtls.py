@@ -268,6 +268,9 @@ def add_anchor_identity_params(device, *, uwb_mac=2):
         ("UWB_AN_COUNT", 2, "uint8"),
         ("UWB_AN0_MAC", 1, "uint16"),
         ("UWB_AN1_MAC", 2, "uint16"),
+        ("UWB_INIT2_MAC", 0, "uint16"),
+        ("UWB_INIT3_MAC", 0, "uint16"),
+        ("UWB_INIT4_MAC", 0, "uint16"),
     ):
         set_fake_param(device, name, value, param_type)
 
@@ -293,6 +296,18 @@ async def test_refill_requests_only_missing_anchor_params(extension, device):
     # a complete snapshot is never polled again
     await extension._poll_param_refill(time.monotonic() + 10_000)
     assert sorted(device.read_requests) == ["UWB_AN1_MAC", "UWB_MAC"]
+
+
+async def test_refill_recovers_a_missing_initiator_despite_a_known_name(
+    extension, device
+):
+    add_anchor_identity_params(device)
+    device.drop_from_list = {"UWB_INIT3_MAC"}
+    await discover(extension, device)
+    device.read_requests.clear()
+    await extension._poll_param_refill(time.monotonic() + REFILL_INITIAL_DELAY + 1)
+    assert device.read_requests == ["UWB_INIT3_MAC"]
+    assert DEVICE_SYSID not in extension._refill
 
 
 async def test_refill_restores_anchor_name(extension, device, builder, hub):

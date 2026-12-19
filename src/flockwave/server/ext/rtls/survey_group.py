@@ -110,7 +110,9 @@ def armed_refusal(ext: "RtlsExtension") -> Optional[str]:
     radio, so the positions of the tags jump. An arming state that is not
     known does not refuse: the server cannot tell a drone that is off."""
     registry = getattr(ext.app, "object_registry", None)
-    for uav_id in sorted(registry.ids_by_type(UAV)) if registry else ():
+    if not registry:
+        return None
+    for uav_id in sorted(registry.ids_by_type(UAV)):
         if registry.find_by_id(uav_id).status.armed:
             return f"Drone {uav_id} is armed"
     return None
@@ -140,9 +142,8 @@ def _left_out(
 
 
 def step_order(ext: "RtlsExtension", anchors: list[Anchor]) -> list[Anchor]:
-    """The stored slot order when the group is exactly one cell, so that the
-    first step is the session the anchors already run: it restarts no radio
-    and its acks say every anchor is in the survey before any role moves.
+    """Keep A0 first and preserve slot order when the group is one cell.
+    A step may still restart the radio to use faster, single-initiator timing.
     Any other group keeps the order it was given in."""
     initiators = [anchor for anchor in anchors if not anchor.boot_responder]
     if len(initiators) != 1:

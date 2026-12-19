@@ -110,6 +110,13 @@ enables it.
   compares it with what A0 runs. A write applies on the board at once, so
   `X-RTLS-CELL` only writes: the tags first, the anchors only when every tag
   took it. One apply at a time; one server is one cell.
+- **Verify and the lock preflight check every expected range.** Each
+  anchor must hear every configured initiator except itself. Eight anchors
+  with four initiators have 28 directed links, including the three A0
+  measures. A positive `rnghz` alone cannot establish that. Each anchor's
+  latest complete TWR summary must contain all its peers and be at most
+  three seconds old. A missing link fails the cell rule and produces an
+  acknowledgeable lock warning. The settings view still compares settings.
 - **A survey gives every anchor its own position.** `X-RTLS-SURVEY` makes
   each anchor of a group the ranging initiator in turn (`UWB_SURVEY`, held
   in the anchors' RAM: an anchor returns to its stored session by itself
@@ -132,6 +139,13 @@ enables it.
   it would lose its initiator at every step and keep the old survey ID. A
   start that leaves one out is refused, and a start that names no group
   takes exactly those anchors.
+  Before fitting, the server waits for fresh summaries from the restored
+  session. After a commit it checks both the new survey ID and fresh ranges.
+  These waits cover links within the participating group, so an intentionally
+  sleeping anchor can stay out. Multi-initiator cells get a 25-second window
+  for resynchronization, extended for longer survey holds. A missing link
+  fails the return or leaves the commit incomplete with the same fit
+  available for retry.
 - **A commit names the survey it commits.** The survey state carries a
   `revision`, in every reply and notification, that the server raises on
   every change of what it holds (a phase, a measurement, a fit, a commit's

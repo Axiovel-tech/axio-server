@@ -7,6 +7,7 @@ import time
 import pytest
 import trio
 from anchor_lock_support import CODE_50, HEALTHY_A1, _lock
+from cell_settings_support import CODE_83
 from cell_settings_support import _request as cell_request
 from cell_settings_support import _states as cell_states
 from rtls_support import make_message
@@ -28,6 +29,7 @@ from survey_support import (
 )
 
 from flockwave.server.ext.rtls import survey as survey_module
+from flockwave.server.ext.rtls.cell_settings import cell_rule, cell_warnings
 from flockwave.server.ext.rtls.survey_step import StepProblem, end_survey, run_step
 from flockwave.server.message_hub import MessageHub
 from flockwave.server.model.builders import FlockwaveMessageBuilder
@@ -407,6 +409,9 @@ async def test_a_restart_in_a_step_does_not_read_as_a_cell_that_differs(
     kept = {"cellConfig": CODE_50, "txGain": 47}
     assert {key: ext._stats[201][key] for key in kept} == kept
     assert not ext._inf_pending
+    assert CODE_83 is not None
+    await cell.report([201], cellcfg=float(CODE_83))
+    assert ext._stats[201]["cellConfig"] == CODE_50
     await cell.report([204], **restarting)
     # an anchor outside the survey is believed
     assert ext._stats[204]["cellConfig"] is None
@@ -696,15 +701,107 @@ async def test_ranging_reported_before_the_end_is_answered_does_not_count(
     assert trio.current_time() - started == pytest.approx(HOLD, abs=0.02)
 
 
-async def test_the_return_waits_no_longer_than_the_hold(
+async def test_the_return_fails_after_the_hold_without_fresh_ranges(
     cell, builder, hub, autojump_clock
 ):
     await _start(cell, builder, hub)
     await until(cell, "returning")
     started = trio.current_time()
 
-    await until(cell, "ready")
+    await until(cell, "failed")
+    assert "no fresh range" in cell.ext._survey.reason
     assert trio.current_time() - started == pytest.approx(HOLD, abs=0.02)
+
+
+async def test_four_initiators_require_all_28_directed_ranges(dialect, nursery):
+    cell = await survey_cell(dialect, nursery, TIERS, leaders=(1, 3, 5, 7))
+    ext = cell.ext
+    assert sum(map(len, ext._twr_summary.values())) == 28
+    assert cell_rule(ext)["status"] == "pass"
+    for sid, rows in list(ext._twr_summary.items()):
+        for peer in rows:
+            cell.mute = {(sid, peer)}
+            await cell.report([sid])
+            assert cell_rule(ext)["status"] == "fail"
+            [warning] = cell_warnings(ext)
+            assert warning["device"] == sid
+            assert f"no fresh range to RTLS anchor A{peer - 1}" in warning["detail"]
+        cell.mute.clear()
+        await cell.report([sid])
+    assert cell_rule(ext)["status"] == "pass"
+
+
+async def test_latest_summary_must_be_fresh_and_complete(dialect, nursery):
+    cell = await survey_cell(dialect, nursery, leaders=(1, 3))
+    ext = cell.ext
+    # Alternating partial generations do not make a whole one.
+    for muted in (1, 3):
+        cell.mute = {(204, muted)}
+        await cell.report([204])
+        assert cell_rule(ext)["status"] == "fail"
+    cell.mute.clear()
+    await cell.report()
+    assert cell_rule(ext)["status"] == "pass"
+    ext._on_twr_summary(201, {"ranges": []}, time.monotonic())
+    assert cell_rule(ext)["status"] == "fail"
+    ext._on_twr_summary(
+        201,
+        {"ranges": [{"count": 40, "peerMac": 3, "madM": 0.02}]},
+        time.monotonic() - 3.1,
+    )
+    assert cell_rule(ext)["status"] == "fail"
+    await cell.report()
+    del ext._protocol.devices[202].params["UWB_INIT3_MAC"]
+    assert "incomplete initiator list" in cell_rule(ext)["detail"]
+
+
+async def test_preflight_sees_a_missing_responder_and_inconsistent_schedules(
+    dialect, nursery
+):
+    cell = await survey_cell(dialect, nursery, leaders=(1, 3))
+    ext = cell.ext
+    devices = ext._protocol.devices
+    missing = devices.pop(204)
+    assert "A3 is missing" in cell_rule(ext)["detail"]
+    devices[204] = missing
+    assert cell_rule(ext)["status"] == "pass"
+    # All expected measurements can still be cached when a setting changes.
+    params = devices[202].params
+    params["UWB_INIT2_MAC"] = params["UWB_INIT4_MAC"]
+    assert "A1 has inconsistent initiators" in cell_rule(ext)["detail"]
+
+
+async def test_survey_waits_for_a_secondary_even_with_a_healthy_rate(
+    dialect, nursery, builder, hub, autojump_clock
+):
+    cell = await survey_cell(dialect, nursery, leaders=(1, 3))
+    cell.mute.add((204, 3))
+    await _start(cell, builder, hub)
+    await until(cell, "returning")
+    await cell.report()
+    assert cell.ext._stats[204]["rangingRateHz"] > 0
+    await trio.sleep(20)
+    assert cell.ext._survey.state == "returning"
+    cell.mute.clear()
+    await cell.report()
+    await until(cell, "ready")
+    cell.mute.add((201, 3))
+    answer = await commit(cell, builder, hub)
+    assert answer["result"] == "incomplete"
+    assert "A0 has no fresh range to RTLS anchor A2" in answer["reason"]
+    assert answer["survey"]["commit"]["running"] == IDS
+    cell.mute.clear()
+    assert (await commit(cell, builder, hub))["result"] == "committed"
+
+
+async def test_missing_secondary_names_the_link_instead_of_returning_ready(
+    dialect, nursery, builder, hub, autojump_clock
+):
+    cell = await survey_cell(dialect, nursery, leaders=(1, 3))
+    cell.mute.add((204, 3))
+    survey = await measure(cell, builder, hub)
+    assert survey["state"] == "failed"
+    assert "A3 has no fresh range to RTLS anchor A2" in survey["reason"]
 
 
 async def test_a_defect_in_the_run_fails_the_survey_only(

@@ -92,6 +92,12 @@ async def anchors_report(ext, ids=None, **stats):
             continue
         healthy = HEALTHY_A0 if system_id == 201 else HEALTHY_A1
         await ext._on_stats(system_id, {**healthy, **stats}, time.monotonic())
+        if system_id != 201:
+            ext._on_twr_summary(
+                system_id,
+                {"ranges": [{"peerMac": 1, "count": 35, "madM": 0.01}]},
+                time.monotonic(),
+            )
 
 
 async def tag_reports(ext, *entries, system_id=TAG, **stats):

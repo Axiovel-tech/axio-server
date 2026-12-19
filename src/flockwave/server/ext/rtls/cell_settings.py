@@ -27,6 +27,8 @@ from rtlslink.cell_settings import RATE_PRESETS, TX_GAIN_PARAM, rate_hz, tx_gain
 
 from flockwave.server.ext.show.extension import authorizes_flight
 
+from .anchor_links import link_problems
+
 if TYPE_CHECKING:
     from .extension import RtlsExtension
 
@@ -133,18 +135,34 @@ def cell_view(ext: "RtlsExtension") -> tuple[dict[str, Any], dict[int, _State]]:
 
 
 def _not_ok(ext: "RtlsExtension") -> list[tuple[Optional[int], str]]:
-    """``(system id, "<name>: <what>")`` of every online device that is not
-    ``ok``; without a reference a single ``(None, why)`` for the cell."""
+    """Settings and ranging problems for Verify and the lock preflight."""
+    from .extension import REFILL_MAX_ANCHOR_TABLE
+
     members = _members(ext)
     reference = _reference(members)
     if reference is None:
         return [(None, "Cell settings: no A0 to compare")]
-    found = []
+    anchors = {m.system_id: m.name for m in members if m.anchor}
+    problems = link_problems(ext, anchors)
+    found: list[tuple[Optional[int], str]] = []
+    # A missing responder would otherwise disappear along with all its links.
+    present = {m.params.get("UWB_MAC") for m in members if m.anchor}
+    count = reference.params.get("UWB_AN_COUNT", 0)
+    if count > REFILL_MAX_ANCHOR_TABLE:
+        return [(None, "A0's anchor table is too large")]
+    for index in range(count):
+        mac = reference.params.get(f"UWB_AN{index}_MAC")
+        if not mac:
+            found.append((None, f"A0's anchor table is missing row {index}"))
+        elif mac not in present:
+            found.append((None, f"A{index} is missing from the cell"))
     for member in members:
         state, detail = _state(member, reference)
         if state != "ok":
             text = detail or _STATE_DETAILS[state]
             found.append((member.system_id, f"{member.name}: {text}"))
+        elif member.system_id in problems:
+            found.append((member.system_id, problems[member.system_id]))
     return found
 
 
@@ -157,8 +175,7 @@ def cell_warnings(ext: "RtlsExtension") -> list[dict[str, Any]]:
 
 
 def cell_rule(ext: "RtlsExtension") -> dict[str, Any]:
-    """The X-RTLS-VERIFY ``cell`` rule: an error while any online device is
-    not ``ok`` or there is no reference."""
+    """Verify running settings and the expected directed ranges."""
     problems = [text for _, text in _not_ok(ext)]
     return {
         "id": "cell",

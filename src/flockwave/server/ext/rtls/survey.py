@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Optional
 import trio
 from rtlslink.survey import ROLE_RESPONDER, SurveyAnchor, hold_for, time_limit
 
+from .anchor_links import link_problems, link_timeout
 from .cell_settings import write_refusal
 from .survey_commit import (
     CONFIRM_TIMEOUT,
@@ -121,12 +122,14 @@ class _Run:
     rebooted: set[int] = field(default_factory=set)
     cancelled: bool = False
     scope: trio.CancelScope = field(default_factory=trio.CancelScope)
-    #: the anchors that reported ranging since the end command was answered
-    returned: set[int] = field(default_factory=set)
 
     @property
     def ids(self) -> list[int]:
         return [anchor.system_id for anchor in self.anchors]
+
+    @property
+    def names(self) -> dict[int, str]:
+        return {anchor.system_id: anchor.name for anchor in self.anchors}
 
 
 def _restarted(before: int, now: int) -> bool:
@@ -230,14 +233,23 @@ class Survey:
         an anchor without a survey."""
         if self.involves(system_id):
             for key in _SESSION_STATS:
-                if stats.get(key) is None and previous.get(key) is not None:
+                # A survey can temporarily run a different block length.
+                transient = key == "cellConfig" and self.state in (
+                    "measuring",
+                    "returning",
+                )
+                if (transient or stats.get(key) is None) and previous.get(
+                    key
+                ) is not None:
                     stats[key] = previous[key]
+
+    def on_ranges(self, system_id: int) -> None:
+        if self.involves(system_id):
+            self._changed.set()
 
     def on_stats(self, system_id: int, stats: dict[str, Any]) -> None:
         run = self._run
         if run is not None and system_id in run.booted:
-            if (stats.get("rangingRateHz") or 0) > 0:
-                run.returned.add(system_id)
             boots, uptime = run.booted[system_id]
             now_boots, now_uptime = self._boot_marks(system_id, stats)
             if (None not in (boots, now_boots) and now_boots != boots) or (
@@ -370,7 +382,7 @@ class Survey:
             return "warnings", None
         held, self.state, self.reason = self.reason, "committing", None
         self._notify()
-        committed = False
+        incomplete: Optional[str] = INCOMPLETE
         try:
             try:
                 plan = await plan_commit(
@@ -383,14 +395,14 @@ class Survey:
             else:
                 if reason is None:
                     run.plan = plan
-                    committed = await self._write_and_confirm(run, plan)
+                    incomplete = await self._write_and_confirm(run, plan)
         finally:
-            self.state = "committed" if committed else "ready"
-            self.reason = None if committed else held if reason else INCOMPLETE
+            self.state = "ready" if incomplete else "committed"
+            self.reason = held if reason else incomplete
         self._notify()
         if reason is not None:
             return "refused", reason
-        return ("committed", None) if committed else ("incomplete", INCOMPLETE)
+        return ("incomplete", incomplete) if incomplete else ("committed", None)
 
     def _commit_refusal(self, run: _Run, fit: SurveyFit) -> Optional[str]:
         return commit_refusal(
@@ -402,15 +414,16 @@ class Survey:
             retry=run.plan is not None,
         )
 
-    async def _write_and_confirm(self, run: _Run, plan: Plan) -> bool:
-        """Writes every anchor of the group its position and waits until
-        each reports the new survey ID; whether every anchor did both. The
-        ID is the one an anchor reports, never the -1 of a restart, which a
-        simulated anchor does not show."""
+    async def _write_and_confirm(self, run: _Run, plan: Plan) -> Optional[str]:
+        """Check both the reported survey ID and the restored ranging links.
+        A failed confirmation leaves the same plan available for retry."""
         ext, survey_id = self._ext, plan.survey_id
         running: list[int] = []
         commit = run.commit = {"surveyId": survey_id, "results": {}, "running": running}
         self._notify()
+        # Count the parallel writes inside this budget. The preceding reads
+        # take at most 2 s and Control waits 30 s for the whole commit.
+        deadline = trio.current_time() + link_timeout(ext, run.ids, CONFIRM_TIMEOUT)
         results = commit["results"] = await write_locations(
             ext, run.anchors, plan.values
         )
@@ -420,16 +433,25 @@ class Survey:
             for anchor in run.anchors
             if results[str(anchor.system_id)]["written"] == "changed"
         }
-        with trio.move_on_after(CONFIRM_TIMEOUT):
+        after = time.monotonic()
+        problem = INCOMPLETE
+        with trio.move_on_at(deadline):
             while True:
                 reporting = running_ids(ext, run.anchors, survey_id)
                 if reporting != running:
                     running = commit["running"] = reporting
                     self._notify()
                 if written <= set(running):
-                    break
+                    if written != set(run.ids):
+                        return INCOMPLETE
+                    problems = link_problems(ext, run.names, after=after)
+                    if not problems:
+                        return None
+                    problem = next(iter(problems.values()))
+                else:
+                    problem = INCOMPLETE
                 await self._changed.wait()
-        return written == set(run.ids) == set(running)
+        return problem
 
     # ---- the run ----
 
@@ -444,7 +466,8 @@ class Survey:
         except Exception as ex:
             failure = self._defect(ex)
         try:
-            await self._return(run)
+            problem = await self._return(run)
+            failure = failure or problem
             if failure is None and not run.cancelled:
                 await read_stored(self._ext, run.ids, fresh=False)
                 try:
@@ -521,20 +544,29 @@ class Survey:
             return "not operating"
         return "its radio is not running, or the step does not fit its slots"
 
-    async def _return(self, run: _Run) -> None:
-        """Ends the survey on every anchor and waits until every boot
-        responder reports ranging again. An anchor that did not take the end
-        returns by itself, so the wait is then the hold time."""
+    async def _return(self, run: _Run) -> Optional[str]:
+        """End the steps and require fresh evidence of the stored links.
+        The end acknowledgement alone says nothing about radio recovery."""
         self.state = "returning"
         self._notify()
         group = [SurveyAnchor(anchor.system_id, anchor.mac) for anchor in run.order]
-        waiting = {a.system_id for a in run.order if a.boot_responder}
-        deadline = trio.current_time() + hold_for(run.rounds, run.block_ms)
+        hold = hold_for(run.rounds, run.block_ms)
+        started = trio.current_time()
+        deadline = started + link_timeout(self._ext, run.ids, hold)
         unanswered = await end_survey(self._ext, group)
-        run.returned.clear()
+        after = time.monotonic()
+        if unanswered:
+            # A device that missed the command goes back when its hold expires.
+            await trio.sleep_until(started + hold)
+            # Its first complete summary can only follow that return.
+            deadline = max(deadline, trio.current_time() + 3.0)
         with trio.move_on_at(deadline):
-            while unanswered or not waiting <= run.returned:
+            while True:
+                problems = link_problems(self._ext, run.names, after=after)
+                if not problems:
+                    return None
                 await self._changed.wait()
+        return next(iter(problems.values()))
 
     def _fitted(
         self,
