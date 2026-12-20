@@ -411,9 +411,7 @@ class Survey:
         running: list[int] = []
         commit = run.commit = {"surveyId": survey_id, "results": {}, "running": running}
         self._notify()
-        results = commit["results"] = await write_locations(
-            ext, run.anchors, plan.values
-        )
+        results = commit["results"] = await write_locations(ext, run.anchors, plan)
         self._notify()
         written = {
             anchor.system_id
