@@ -33,7 +33,6 @@ if TYPE_CHECKING:
 __all__ = (
     "RANGE_DEVIATION_DANGER_M",
     "RANGE_DEVIATION_WARNING_M",
-    "SURVEY_DRIFT_WARNING_M",
     "anchors_rule",
     "location_from_params",
     "positioned",
@@ -45,7 +44,7 @@ __all__ = (
     "survey_warnings",
 )
 
-#: an anchor warns while the range to either initiator is farther than
+#: an anchor warns while the range to any initiator is farther than
 #: this from the one its survey measured, metres, either sign. The firmware's
 #: own bound (rtls-link-zephyr ``docs/reference/anchor-health.md``, "Range
 #: check"), which its ring shows.
@@ -54,11 +53,6 @@ RANGE_DEVIATION_WARNING_M = 0.08
 #: beyond this the range check says the anchor stands elsewhere, metres,
 #: either sign; the firmware's second bound. Still a warning on the ground.
 RANGE_DEVIATION_DANGER_M = 0.20
-
-#: a tag's live initiator ranges farther than this from the distances between
-#: the advertised positions are worth a look, metres. The stat includes the
-#: survey fit's own residual on each pair, so it informs and blocks nothing.
-SURVEY_DRIFT_WARNING_M = 0.10
 
 
 def _float32(value: float) -> float:
@@ -124,7 +118,10 @@ class _Anchor:
     on_air: bool
     #: the flag of the position it stores
     planar: bool
+    #: the anchor's worst range check, and the name of the initiator it is
+    #: against when that anchor is known
     range_deviation_m: Optional[float]
+    deviation_against: Optional[str]
     #: In a single-initiator cell A0 has no peer to range to.
     expects_range: bool
 
@@ -135,15 +132,6 @@ class _Anchor:
     @property
     def deviates_far(self) -> bool:
         return range_level(self.range_deviation_m) == "danger"
-
-
-def _worst_deviation(stats: Mapping[str, Any]) -> Optional[float]:
-    """The signed reading farthest from its survey reference, if any."""
-    first = stats.get("rangeDeviationM")
-    second = stats.get("rangeDeviation2M")
-    if first is None or (second is not None and abs(second) > abs(first)):
-        return second
-    return first
 
 
 def range_level(deviation: Optional[float]) -> Optional[str]:
@@ -178,6 +166,8 @@ def _anchors(ext: "RtlsExtension", views: Sequence["AnchorView"]) -> list[_Ancho
     from .extension import _decoded_device_params
 
     devices = ext._protocol.devices if ext._protocol else {}
+    names = {view["systemId"]: view["name"] for view in views}
+    by_mac = ext._anchor_system_ids()
     anchors = []
     for view in views:
         device = devices.get(view["systemId"])
@@ -199,10 +189,11 @@ def _anchors(ext: "RtlsExtension", views: Sequence["AnchorView"]) -> list[_Ancho
                 survey_id,
                 advertised is not None,
                 stored is not None and stored.location.planar,
-                _worst_deviation(stats),
+                stats.get("rangeDeviationM"),
+                names.get(by_mac.get(stats.get("rangeDeviationInitiatorMac"))),
                 view["role"] != "anchor-initiator"
                 or bool(params.get("UWB_INIT2_MAC"))
-                or "rangeDeviation2M" in stats,
+                or "rangeDeviationM" in stats,
             )
         )
     return anchors
@@ -215,7 +206,7 @@ def survey_inputs(stats: Mapping[str, Any]) -> tuple[Any, ...]:
     return (
         stats.get("surveyId"),
         stats.get("cellConfig") is None,
-        range_level(_worst_deviation(stats)),
+        range_level(stats.get("rangeDeviationM")),
         stats.get("anchorsExcluded"),
         table and [entry for entry in table if entry["state"] != IN_USE],
         stats.get("sleeping"),
@@ -289,9 +280,10 @@ def _off_survey(anchor: _Anchor, cell: Optional[int]) -> Optional[str]:
 
 def _deviation(anchor: _Anchor) -> str:
     cm = abs(anchor.range_deviation_m or 0.0) * 100
+    to = f" to {anchor.deviation_against}" if anchor.deviation_against else ""
     if anchor.deviates_far:
-        return f"{anchor.name} moved: {cm:.0f} cm off its surveyed range"
-    return f"{anchor.name} is {cm:.0f} cm off its surveyed range"
+        return f"{anchor.name} moved: {cm:.0f} cm off its surveyed range{to}"
+    return f"{anchor.name} is {cm:.0f} cm off its surveyed range{to}"
 
 
 def survey_warnings(
@@ -394,25 +386,16 @@ def survey_rule(
     return _rule("survey", "Anchor survey", "error", problems, ok)
 
 
-def anchors_rule(
-    ext: "RtlsExtension", views: Sequence["AnchorView"], now: float
-) -> dict[str, Any]:
+def anchors_rule(ext: "RtlsExtension", views: Sequence["AnchorView"]) -> dict[str, Any]:
     """The X-RTLS-VERIFY ``anchors`` rule: a warning while an anchor's range
-    check warns, at either level, or a tag's live ranges drifted from the
-    advertised positions. Without a problem it names the anchors that should
-    report a range but do not, and is ``skipped`` when none reports one."""
+    check warns, at either level. Without a problem it names the anchors that
+    should report a range but do not, and is ``skipped`` when none reports
+    one."""
     problems = []
     anchors = _anchors(ext, views)
     for anchor in anchors:
         if anchor.deviates:
             problems.append(_deviation(anchor))
-    for tag in _tags(ext, now):
-        drift = (tag.stats or {}).get("surveyDriftM")
-        if drift is not None and drift > SURVEY_DRIFT_WARNING_M:
-            problems.append(
-                f"tag {tag.system_id}: live ranges are {drift * 100:.0f} cm off "
-                "the surveyed positions"
-            )
     expected = [a for a in anchors if a.expects_range]
     unchecked = [a.name for a in expected if a.range_deviation_m is None]
     if len(unchecked) == len(expected):
@@ -421,7 +404,6 @@ def anchors_rule(
         ok = f"range not checked: {', '.join(unchecked)}"
     else:
         ok = "every anchor is on its surveyed range"
-    ok += "; no tag sees its ranges drift"
     rule = _rule("anchors", "Anchor positions", "warning", problems, ok)
     if not problems and len(unchecked) == len(expected):
         rule["status"] = "skipped"

@@ -9,9 +9,10 @@ import pytest
 import trio
 from anchor_lock_support import _lock
 from cell_settings_support import _record_writes
+from rtls_support import set_fake_param
 from rtlslink.anchor_location import AnchorLocation, StoredLocation, encode_param
 from rtlslink.dialect import load_dialect
-from rtlslink.protocol import PARAM_TYPE_CUSTOM
+from rtlslink.protocol import PARAM_ACK_FAILED, PARAM_TYPE_CUSTOM
 from survey_support import (
     FLAT,
     LOC_PARAM,
@@ -29,7 +30,11 @@ from survey_support import (
 
 from flockwave.server.ext.rtls import survey as survey_module
 from flockwave.server.ext.rtls.extension import RtlsExtension, _stats_json
-from flockwave.server.ext.rtls.survey_commit import next_survey_id, write_locations
+from flockwave.server.ext.rtls.survey_commit import (
+    Plan,
+    next_survey_id,
+    write_locations,
+)
 from flockwave.server.ext.rtls.survey_group import Anchor
 from flockwave.server.message_hub import MessageHub
 from flockwave.server.model.builders import FlockwaveMessageBuilder
@@ -173,6 +178,65 @@ async def test_commit_writes_every_anchor_its_position_and_confirms(
     assert (await _lock(cell.ext, builder, hub, "status"))["anchorLock"]["locked"] is (
         False
     )
+
+
+REFERENCES = ("UWB_REF2_MM", "UWB_REF3_MM", "UWB_REF4_MM")
+
+
+async def _lead_rounds(cell, ids, leaders=(2, 3, 0)):
+    """The anchors ``ids`` run firmware with the leaders of rounds 1 to 3,
+    by UWB MAC, and hold references from an earlier survey."""
+    for system_id in ids:
+        device = cell.devices[system_id]
+        for index, mac in enumerate(leaders):
+            set_fake_param(device, f"UWB_INIT{index + 2}_MAC", mac, "uint16")
+        for name in REFERENCES:
+            set_fake_param(device, name, 1234, "uint32")
+        await cell.ext.get_param_list(system_id)
+
+
+def _references(cell, system_id):
+    params = cell.devices[system_id].params
+    return [int.from_bytes(params[name][0], "little") for name in REFERENCES]
+
+
+async def test_a_commit_writes_every_anchor_its_references_to_the_leaders(
+    cell, builder, hub, autojump_clock
+):
+    # B (202) and C (203) lead rounds 1 and 2; 204's firmware keeps no
+    # reference but row 0's
+    await _lead_rounds(cell, [201, 202, 203])
+    await measure(cell, builder, hub)
+
+    answer = await commit(cell, builder, hub)
+
+    assert answer["result"] == "committed"
+    # each the range the anchor measured in the step that leader led, none to
+    # itself or to a round without a leader
+    assert {system_id: _references(cell, system_id) for system_id in IDS[:3]} == {
+        201: [_range_mm(202, 201), _range_mm(203, 201), 0],
+        202: [0, _range_mm(203, 202), 0],
+        203: [_range_mm(202, 203), 0, 0],
+    }
+    assert not set(REFERENCES) & set(cell.devices[204].params)
+    assert cell.stored(204).reference_mm == _range_mm(201, 204)
+
+
+async def test_an_anchor_that_refuses_a_reference_is_not_given_its_position(
+    cell, builder, hub, autojump_clock
+):
+    await _lead_rounds(cell, [202])
+    cell.devices[202].set_result = PARAM_ACK_FAILED
+    await measure(cell, builder, hub)
+
+    answer = await commit(cell, builder, hub)
+
+    assert (answer["result"], answer["reason"]) == INCOMPLETE
+    assert answer["survey"]["commit"]["results"]["202"] == {
+        "written": "failed",
+        "detail": "RTLS anchor A1 refused its range reference",
+    }
+    assert 202 not in [system_id for system_id, _ in cell.locations]
 
 
 async def test_a_two_tier_cell_is_not_planar(
@@ -369,7 +433,8 @@ async def test_a_write_to_an_anchor_that_just_dropped_fails(cell, autojump_clock
     anchors = [Anchor(202, "A1", 2, True), Anchor(203, "A2", 3, True)]
     cell.lose(203)
 
-    results = await write_locations(cell.ext, anchors, {202: "", 203: ""})
+    plan = Plan(1, {202: "", 203: ""}, {202: {}, 203: {}}, {})
+    results = await write_locations(cell.ext, anchors, plan)
 
     assert results == {
         "202": {"written": "changed"},
@@ -398,7 +463,9 @@ async def test_the_survey_id_is_not_given_without_every_anchors_stored_one(
     assert cell.locations == []
 
     cell.devices[204].respond_to_read = True
-    answer = await commit(cell, builder, hub)
+    # 204's list is incomplete now: the reads of the initiators and references
+    # it does not show wait out their timeout before the writes go out
+    answer = await commit(cell, builder, hub, after=2.5)
     assert answer["result"] == "committed"
     assert answer["survey"]["commit"]["surveyId"] == 2
 
