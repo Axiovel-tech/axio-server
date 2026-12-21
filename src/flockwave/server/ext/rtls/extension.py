@@ -2768,6 +2768,9 @@ STATS_BODY_FIELDS: tuple[tuple[str, str, Callable[[float], Any]], ...] = (
     ("pwrin", "powerInput", _code_name(ANCHOR_POWER_INPUTS)),
     ("chg", "charging", _code_name(ANCHOR_CHARGE_PHASES)),
     ("chgblk", "chargeBlock", _code_name(ANCHOR_CHARGE_BLOCKS)),
+    # the pack discharges although the input is not the battery: the
+    # adapter does not carry the board
+    ("drain", "packDraining", bool),
     ("uwbst", "uwbStatus", int),
     ("rnghz", "rangingRateHz", _rounded(2)),
     ("urst", "radioRestarts", int),
