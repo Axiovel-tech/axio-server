@@ -2656,7 +2656,6 @@ def wire_verify_fleet(extension, device, dialect, *, drone_params=None):
             "surveyId": SURVEY_ID,
             "anchorsUsed": len(VERIFY_ANCHORS),
             "anchorsExcluded": 0,
-            "surveyDriftM": 0.02,
         }
         extension._stats_at[sysid] = time.monotonic()
     return second

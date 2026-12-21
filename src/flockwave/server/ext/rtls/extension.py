@@ -2789,16 +2789,13 @@ STATS_BODY_FIELDS: tuple[tuple[str, str, Callable[[float], Any]], ...] = (
     # the survey ID of the position an anchor's session advertises, and the
     # one a tag's table follows
     ("sid", "surveyId", _survey_id_or_none),
-    # an anchor's live range to its stored initiator minus the one its
-    # survey measured; absent while it has no reading. As reported: the
-    # warning compares it with a bound, and a rounded 0.08004 would not warn
-    # where the anchor's own ring does.
+    # an anchor's worst live range to an initiator minus the one its survey
+    # measured there, and that initiator's UWB MAC; absent while it has no
+    # reading. As reported: the warning compares it with a bound, and a
+    # rounded 0.08004 would not warn where the anchor's own ring does.
     ("rdev", "rangeDeviationM", float),
-    ("rdev2", "rangeDeviation2M", float),
-    *(
-        (name, key, int if digits is None else _rounded(digits))
-        for name, key, digits in TAG_SURVEY_STATS
-    ),
+    ("rdevmac", "rangeDeviationInitiatorMac", int),
+    *((name, key, int) for name, key in TAG_SURVEY_STATS),
     ("rstc", "resetCause", int),
     # cluster-clock sync freshness (fleet-verify clock rule and the UI)
     ("clkok", "clockSyncOk", bool),

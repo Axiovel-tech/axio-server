@@ -344,11 +344,10 @@ def test_an_anchors_survey_stats():
 
 
 def test_a_tags_survey_stats():
-    body = _stats_json(TAG, {**TAG_STATS, "anexc": 2.0, "sdrift": 0.03456})
+    body = _stats_json(TAG, {**TAG_STATS, "anexc": 2.0})
 
     assert body["surveyId"] == 1
     assert (body["anchorsUsed"], body["anchorsExcluded"]) == (4, 2)
-    assert body["surveyDriftM"] == 0.0346
     assert _stats_json(TAG, {**TAG_STATS, "sid": 0.0})["surveyId"] is None
 
 
@@ -357,7 +356,7 @@ def test_a_tag_without_the_table_stats_reports_none_of_them():
 
     body = _stats_json(TAG, old)
 
-    for key in ("surveyId", "anchorsUsed", "anchorsExcluded", "surveyDriftM"):
+    for key in ("surveyId", "anchorsUsed", "anchorsExcluded"):
         assert key not in body
 
 
@@ -395,7 +394,6 @@ async def test_a_tags_report_reaches_the_stats_as_the_firmware_sends_it(dialect)
         4,
         1,
     )
-    assert stats["surveyDriftM"] == 0.02
     assert stats["anchorTable"] == [
         {"row": 0, "mac": 1, "state": "in-use", "systemId": 201},
         {"row": None, "mac": 4, "state": "other-survey", "systemId": 204},

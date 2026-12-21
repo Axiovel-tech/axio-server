@@ -361,39 +361,43 @@ async def test_lock_warns_at_the_range_checks_two_levels(
     assert body["result"] == "locked"
 
 
-@pytest.mark.parametrize(
-    "readings",
-    [{"rdev2": -0.25}, {"rdev": 0.1, "rdev2": -0.25}, {"rdev": 0.25, "rdev2": -0.1}],
-)
-async def test_the_worse_range_drives_survey_lock_and_verify(
-    dialect, builder, hub, readings
-):
+async def test_the_range_check_names_the_initiator_it_is_against(dialect, builder, hub):
     ext, _ = await _positioned(dialect)
-    await anchors_report(ext, [203], **readings)
-    assert ext._stats[203]["rangeDeviation2M"] == readings["rdev2"]
+    await anchors_report(ext, [203], rdev=-0.25, rdevmac=4.0)
+    assert ext._stats[203]["rangeDeviationInitiatorMac"] == 4
     survey = await _survey(ext, builder, hub)
     assert survey["rangeDanger"] == survey["rangeDeviation"] == [203]
     warnings = (await _lock(ext, builder, hub, "status"))["warnings"]
-    assert [w["code"] for w in warnings] == ["range-deviation-danger"]
-    assert "25 cm" in warnings[0]["detail"]
+    assert [(w["code"], w["detail"]) for w in warnings] == [
+        (
+            "range-deviation-danger",
+            "RTLS anchor A2 moved: 25 cm off its surveyed range to RTLS anchor A3",
+        )
+    ]
     assert (await _rule(ext, "anchors"))["detail"] == warnings[0]["detail"]
 
-    await anchors_report(ext, [203], moved=1.0, rdev2=0.08)
+    # an initiator the server does not know is not named
+    await anchors_report(ext, [203], rdev=-0.25, rdevmac=9.0)
+    warnings = (await _lock(ext, builder, hub, "status"))["warnings"]
+    assert warnings[0]["detail"] == "RTLS anchor A2 moved: 25 cm off its surveyed range"
+
+    # the retired second reading of older firmware grades nothing
+    await anchors_report(ext, [203], moved=1.0, rdev2=-0.25)
     survey = await _survey(ext, builder, hub)
     assert survey["rangeDanger"] == survey["rangeDeviation"] == []
 
 
-async def test_the_primary_initiator_can_report_a_range_to_the_second(dialect):
+async def test_the_primary_initiator_can_report_a_range_to_another(dialect):
     ext, devices = await _positioned(dialect)
     set_fake_param(devices[201], "UWB_INIT2_MAC", 2, "uint16")
     await ext.get_param_list(201)
-    await anchors_report(ext, [202, 203, 204], rdev=0.01)
+    await anchors_report(ext, [202, 203, 204], rdev=0.01, rdevmac=1.0)
     assert (
         "range not checked: RTLS anchor A0" in (await _rule(ext, "anchors"))["detail"]
     )
-    await anchors_report(ext, [201], rdev2=0.01)
+    await anchors_report(ext, [201], rdev=0.01, rdevmac=2.0)
     assert "every anchor" in (await _rule(ext, "anchors"))["detail"]
-    await anchors_report(ext, [201], rdev2=-0.25)
+    await anchors_report(ext, [201], rdev=-0.25, rdevmac=2.0)
     assert (await _rule(ext, "anchors"))["status"] == "fail"
 
 
@@ -740,12 +744,13 @@ async def test_an_anchor_table_or_bias_a_tag_still_holds_is_not_its_frame(dialec
 # ---- X-RTLS-VERIFY anchors --------------------------------------------------
 
 
-async def test_verify_warns_of_both_range_check_levels_and_drift(dialect):
+async def test_verify_warns_of_both_range_check_levels(dialect):
     ext, _ = await _positioned(dialect)
     await anchors_report(ext, [202], rdev=0.0801)
     await anchors_report(ext, [203], rdev=-0.25)
     # the retired motion watch of older firmware says nothing
     await anchors_report(ext, [204], moved=1.0)
+    # the retired survey drift of older tag firmware says nothing either
     await tag_reports(ext, sdrift=0.1234)
 
     rule = await _rule(ext, "anchors")
@@ -753,8 +758,7 @@ async def test_verify_warns_of_both_range_check_levels_and_drift(dialect):
     assert (rule["severity"], rule["status"]) == ("warning", "fail")
     assert rule["detail"] == (
         "RTLS anchor A1 is 8 cm off its surveyed range; "
-        "RTLS anchor A2 moved: 25 cm off its surveyed range; "
-        f"tag {TAG}: live ranges are 12 cm off the surveyed positions"
+        "RTLS anchor A2 moved: 25 cm off its surveyed range"
     )
     # judgment material: it does not fail the survey itself
     assert (await _rule(ext, "survey"))["status"] == "pass"
@@ -763,14 +767,13 @@ async def test_verify_warns_of_both_range_check_levels_and_drift(dialect):
 async def test_the_anchors_rule_passes_at_its_bounds(dialect):
     ext, _ = await _positioned(dialect)
     await anchors_report(ext, [202, 203, 204], rdev=-0.08)
-    await tag_reports(ext, sdrift=0.10)
 
     rule = await _rule(ext, "anchors")
 
     # the initiator A0 is what the others range to: it has no check
     assert (rule["status"], rule["detail"]) == (
         "pass",
-        "every anchor is on its surveyed range; no tag sees its ranges drift",
+        "every anchor is on its surveyed range",
     )
 
 
@@ -780,13 +783,12 @@ async def test_the_anchors_rule_names_the_anchors_it_cannot_check(dialect):
     rule = await _rule(ext, "anchors")
     assert (rule["status"], rule["detail"]) == (
         "skipped",
-        "no anchor reports its range check; no tag sees its ranges drift",
+        "no anchor reports its range check",
     )
 
     await anchors_report(ext, [203], rdev=0.01)
     rule = await _rule(ext, "anchors")
     assert (rule["status"], rule["detail"]) == (
         "pass",
-        "range not checked: RTLS anchor A1, RTLS anchor A3; "
-        "no tag sees its ranges drift",
+        "range not checked: RTLS anchor A1, RTLS anchor A3",
     )
