@@ -1,5 +1,5 @@
 """A newer flight command to a drone cancels the retries of the older one, so
-an unacknowledged Hold cannot put a drone back into BRAKE after a Land."""
+an unacknowledged Hold cannot put a drone back into GUIDED after a Land."""
 
 from types import SimpleNamespace
 

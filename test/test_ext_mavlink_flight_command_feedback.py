@@ -36,7 +36,7 @@ LINK = dialect.MAVLink(None, srcSystem=7, srcComponent=1)
 ARMED = dialect.MAV_MODE_FLAG_SAFETY_ARMED
 CUSTOM_MODE = dialect.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
 
-LOITER, RTL, LAND, BRAKE, SHOW = 5, 6, 9, 17, 127
+GUIDED, LOITER, RTL, LAND, BRAKE, SHOW = 4, 5, 6, 9, 17, 127
 GOOD_POSITION = (
     EKFStatusFlags.ATTITUDE
     | EKFStatusFlags.POS_HORIZ_REL
@@ -157,16 +157,16 @@ async def test_a_hold_the_drone_accepts_but_does_not_enter_names_its_mode():
         nursery.cancel_scope.cancel()
 
     assert sent == [MAVCommand.DO_SET_MODE]
-    assert "Hold position sent, but the drone is in LOITER, not BRAKE" in str(
+    assert "Hold position sent, but the drone is in LOITER, not GUIDED" in str(
         error.value
     )
 
 
-async def test_a_hold_is_confirmed_when_the_heartbeat_shows_brake():
+async def test_a_hold_is_confirmed_when_the_heartbeat_shows_guided():
     driver, uav, _, _ = make()
 
     async with trio.open_nursery() as nursery:
-        nursery.start_soon(keep_beating, uav, [BRAKE])
+        nursery.start_soon(keep_beating, uav, [GUIDED])
         assert await driver.send_hover_signal([uav])[uav] is None
         nursery.cancel_scope.cancel()
 

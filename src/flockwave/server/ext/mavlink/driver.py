@@ -30,6 +30,7 @@ from trio import (
     TooSlowError,
     fail_after,
     move_on_after,
+    open_nursery,
     sleep,
 )
 from trio_util import periodic
@@ -1182,31 +1183,54 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
     ) -> dict[MAVLinkUAV, Any]:
         channel = transport_options_to_channel(transport)
 
+        # A drone that is already in GUIDED, for instance on its way to a "fly to"
+        # target, ignores a request for GUIDED: hold it on its own address, at
+        # the same time as the broadcast so it does not wait for the others
+        guided = [uav for uav in uavs if uav.is_in_flight_mode("guided")]
+        others = [uav for uav in uavs if uav not in guided]
+        results: dict[MAVLinkUAV, Any] = {}
+
+        async def hold(uav: MAVLinkUAV) -> None:
+            try:
+                await self._send_hover_signal_single(uav, transport=transport)
+            except Exception as ex:
+                results[uav] = ex
+            else:
+                results[uav] = None
+
         # TODO(ntamas): HACK HACK HACK This won't work for a PixHawk as we are
         # hardcoding the ArduCopter mode numbers here. If we wanted to do this
         # properly, we would not be able to broadcast because different UAVs
         # may have different autopilots and the mode numbers might be different.
-        # BRAKE (17) holds position and altitude without reading the RC sticks;
-        # POSHOLD followed a throttle stick left at the bottom down to the floor.
-        base_mode, mode, submode = MAVModeFlag.CUSTOM_MODE_ENABLED, 17, 0
+        # GUIDED (4) without a target stops the drone and keeps its place and
+        # altitude without reading the RC sticks. BRAKE lets a drone that was
+        # nearly still drift away; POSHOLD follows a throttle stick left at the
+        # bottom down to the floor.
+        base_mode, mode, submode = MAVModeFlag.CUSTOM_MODE_ENABLED, 4, 0
 
         command = self._broadcast_flight_command(
-            uavs,
+            others,
             partial(self._send_hover_signal_single, transport=transport),
-            mode="brake",
+            mode="guided",
             description="Hold position",
         )
-        acks = await self.broadcast_command_long(
-            uavs,
-            MAVCommand.DO_SET_MODE,
-            param1=float(base_mode),
-            param2=float(mode),
-            param3=float(submode),
-            channel=channel,
+        async with open_nursery() as nursery:
+            for uav in guided:
+                nursery.start_soon(hold, uav)
+            acks = await self.broadcast_command_long(
+                others,
+                MAVCommand.DO_SET_MODE,
+                param1=float(base_mode),
+                param2=float(mode),
+                param3=float(submode),
+                channel=channel,
+            )
+        results.update(
+            self._results_of_broadcast(
+                others, acks, "hold position", command.retry, command
+            )
         )
-        return self._results_of_broadcast(
-            uavs, acks, "hold position", command.retry, command
-        )
+        return results
 
     async def _send_hover_signal_single(
         self, uav: "MAVLinkUAV", *, transport=None
@@ -1214,8 +1238,8 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         channel = transport_options_to_channel(transport)
         await self._send_flight_command_single(
             uav,
-            partial(uav.set_mode, "brake", channel=channel),
-            mode="brake",
+            partial(uav.hold_position, channel=channel),
+            mode="guided",
             description="Hold position",
         )
 
@@ -3150,6 +3174,36 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         )
         if not success:
             raise RuntimeError("Failed to remove show file")
+
+    async def hold_position(self, *, channel: str = Channel.PRIMARY) -> None:
+        """Stops the UAV and makes it keep its place: ArduPilot's GUIDED mode,
+        entered without a target.
+
+        Raises:
+            NotSupportedError: if the UAV does not run ArduPilot; GUIDED means
+                offboard control on PX4
+        """
+        if not isinstance(self._autopilot, ArduPilot):
+            raise NotSupportedError("Hold position is supported on ArduPilot only")
+
+        # ArduPilot ignores a request for the mode it is already in, so a drone
+        # flying to a target in GUIDED has to leave the mode to drop the target
+        if self.is_in_flight_mode("guided"):
+            await self.set_mode("brake", channel=channel)
+        await self.set_mode("guided", channel=channel)
+
+    def is_in_flight_mode(self, mode: str) -> bool:
+        """Returns whether the last heartbeat of the UAV shows the given
+        ArduPilot flight mode.
+        """
+        heartbeat = self.get_last_message(MAVMessageType.HEARTBEAT)
+        if heartbeat is None or not isinstance(self._autopilot, ArduPilot):
+            return False
+        _, number, _ = self._autopilot.get_flight_mode_numbers(mode)
+        return bool(
+            heartbeat.base_mode & MAVModeFlag.CUSTOM_MODE_ENABLED
+            and heartbeat.custom_mode == number
+        )
 
     async def set_mode(
         self, mode: int | str, *, channel: str = Channel.PRIMARY
