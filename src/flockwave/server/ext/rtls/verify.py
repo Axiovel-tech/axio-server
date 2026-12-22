@@ -550,7 +550,7 @@ async def run_verify(
         rules = [
             survey_rule(ext, views, now),
             _frame_rule(ext),
-            anchors_rule(ext, views, now),
+            anchors_rule(ext, views),
             _firmware_rule(ext),
             _pairing_rule(ext),
             await _yaw_rule(ext),
