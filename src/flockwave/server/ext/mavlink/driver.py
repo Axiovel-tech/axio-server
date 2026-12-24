@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from logging import Logger
-from math import inf, isfinite
+from math import inf, isclose, isfinite
 from struct import pack
 from time import monotonic, time
 from typing import Any, Sequence
@@ -63,6 +63,7 @@ from flockwave.server.show import (
     get_coordinate_system_from_show_specification,
     get_geofence_configuration_from_show_specification,
     get_light_program_from_show_specification,
+    get_pad_height_offset_from_show_specification,
     get_trajectory_from_show_specification,
 )
 from flockwave.server.show.formats import SkybrushBinaryShowFile
@@ -163,6 +164,9 @@ ARMED_HEARTBEAT_MAX_AGE = 3.0
 """Seconds after which the last heartbeat no longer tells whether the
 autopilot is armed: three missed 1 Hz ArduPilot heartbeats, Control's default
 "no telemetry" threshold."""
+
+PAD_HEIGHT_OFFSET_PARAMETER = "SHOW_PAD_OFS_Z"
+"""How much higher than planned the take-off pads of the fleet stand, in meters."""
 
 nan = float("nan")
 """"Not a number" constant, used in some MAVLink messages to indicate a default
@@ -538,7 +542,7 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
                 the `.gdmb` header must carry the same hash
             config: the show-level settings of `__show_upload` that do not
                 come from the show file: `coordinateSystem`, `amslReference`,
-                `geofence` and `mission`
+                `padHeightOffset`, `geofence` and `mission`
         """
         try:
             data, summary = decode_gdm_upload_request(gdmb, showHash)
@@ -3102,6 +3106,7 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
             raise RuntimeError("Only NWU coordinate systems are supported")
 
         altitude_reference = get_altitude_reference_from_show_specification(show)
+        pad_height_offset = get_pad_height_offset_from_show_specification(show)
         light_program = get_light_program_from_show_specification(show)
         trajectory = get_trajectory_from_show_specification(show)
         geofence = get_geofence_configuration_from_show_specification(show)
@@ -3138,7 +3143,7 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
 
         await self._replace_show_in_slot(data)
         await self._configure_show_frame_and_reload(
-            coordinate_system, altitude_reference, geofence
+            coordinate_system, altitude_reference, geofence, pad_height_offset
         )
 
     async def upload_gdm_show(self, data: bytes, config: ShowSpecification) -> None:
@@ -3149,19 +3154,20 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         Parameters:
             data: the `.gdmb` bytes, already validated against the show hash
             config: show-level settings with `coordinateSystem`,
-                `amslReference` and `geofence`, as in a `__show_upload`
-                specification
+                `amslReference`, `padHeightOffset` and `geofence`, as in a
+                `__show_upload` specification
         """
         # Parse everything before touching the vehicle
         coordinate_system = get_coordinate_system_from_show_specification(config)
         if coordinate_system.type != "nwu":
             raise RuntimeError("Only NWU coordinate systems are supported")
         altitude_reference = get_altitude_reference_from_show_specification(config)
+        pad_height_offset = get_pad_height_offset_from_show_specification(config)
         geofence = get_geofence_configuration_from_show_specification(config)
 
         await self._replace_show_in_slot(data)
         await self._configure_show_frame_and_reload(
-            coordinate_system, altitude_reference, geofence
+            coordinate_system, altitude_reference, geofence, pad_height_offset
         )
 
     async def _replace_show_in_slot(self, data: bytes) -> None:
@@ -3291,10 +3297,11 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         coordinate_system: FlatEarthToGPSCoordinateTransformation,
         altitude_reference: float | None,
         geofence: GeofenceConfigurationRequest,
+        pad_height_offset: float | None = None,
     ) -> None:
-        """Configures the show origin, orientation, altitude reference and
-        geofence after a show file was uploaded, then asks the drone to
-        reload its show.
+        """Configures the show origin, orientation, altitude reference, pad
+        height offset and geofence after a show file was uploaded, then asks
+        the drone to reload its show.
         """
         # We give some time for the filesystem to flush caches etc before
         # asking the drone to reload the show file. There were some reports
@@ -3310,7 +3317,7 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         encoded_lat = int(coordinate_system.origin.lat * 1e7)
         encoded_lon = int(coordinate_system.origin.lon * 1e7)
         encoded_amsl = (
-            int(altitude_reference * 1e3)
+            round(altitude_reference * 1e3)
             if altitude_reference is not None
             else -32768000
         )
@@ -3322,7 +3329,7 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
                 self,
                 MAVCommand.USER_2,
                 0,  # command code
-                0,  # unused
+                pad_height_offset or 0,
                 0,  # unused
                 coordinate_system.orientation,
                 encoded_lat,
@@ -3348,12 +3355,43 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
             await self.set_parameter("SHOW_ORIGIN_LNG", encoded_lon)
             await self.set_parameter("SHOW_ORIENTATION", orientation)
 
+        if pad_height_offset is not None:
+            await self._verify_pad_height_offset(pad_height_offset)
+
         # Configure and enable geofence
         await self.configure_geofence(geofence)
 
         # Ask drone to reload show file now that we are done with everything
         # else
         await self.reload_show()
+
+    async def _verify_pad_height_offset(self, expected: float) -> None:
+        """Checks that the drone stored the pad height offset. Older firmware
+        acknowledges the command that carries it and ignores the offset.
+
+        Raises:
+            NotSupportedError: if the firmware has no such parameter
+            RuntimeError: if the drone did not answer or holds another value
+        """
+        name = PAD_HEIGHT_OFFSET_PARAMETER
+        try:
+            actual = await self.get_parameter(name)
+        except ParameterNotFoundError:
+            raise NotSupportedError(
+                f"The firmware has no {name}: it cannot check the height of the "
+                f"take-off pad"
+            ) from None
+        except TooSlowError:
+            raise RuntimeError(
+                f"No reply from the drone when reading {name}; its firmware may "
+                f"not have it, or the link is bad"
+            ) from None
+
+        # the drone stores it in single precision
+        if not isclose(actual, expected, rel_tol=1e-6, abs_tol=1e-4):
+            raise RuntimeError(
+                f"The drone holds {name} = {actual:g} m instead of {expected:g} m"
+            )
 
     async def wait_until_connected(self) -> None:
         """Waits until the UAV becomes connected (i.e. when we see the next
