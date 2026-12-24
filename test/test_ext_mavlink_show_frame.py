@@ -277,11 +277,27 @@ async def test_a_cancelled_upload_removes_the_show_in_bounded_time(
 
 
 @KINDS
-@mark.parametrize("offset", [float("nan"), float("inf"), 1e300, "0.3", True])
+@mark.parametrize("offset", [float("nan"), float("inf"), "0.3", True])
 async def test_invalid_offset_fails_before_touching_the_drone(uav, drone, kind, offset):
     with raises(ValueError, match="Invalid pad height offset"):
         await upload(uav, kind, amslReference=100, padHeightOffset=offset)
     assert drone.calls == []
+
+
+@KINDS
+@mark.parametrize("offset", [0.501, -0.501, 1e300])
+async def test_too_large_offset_fails_before_touching_the_drone(
+    uav, drone, kind, offset
+):
+    with raises(ValueError, match="beyond the limit of 0.5 m"):
+        await upload(uav, kind, amslReference=100, padHeightOffset=offset)
+    assert drone.calls == []
+
+
+@mark.parametrize("offset", [0.5, -0.5])
+async def test_offset_at_the_limit_is_sent(uav, drone, offset):
+    await upload(uav, "gdm", amslReference=100, padHeightOffset=offset)
+    assert drone.command[1] == offset
 
 
 @KINDS

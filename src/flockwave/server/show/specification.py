@@ -1,8 +1,13 @@
+from math import isfinite
 from typing import Any, TypedDict
 
 from flockwave.gps.vectors import FlatEarthToGPSCoordinateTransformation
 
 from .trajectory import TrajectorySpecification
+
+MAX_PAD_HEIGHT_OFFSET = 0.5
+"""Largest pad height offset in either direction, in meters. The drones refuse to
+take off beyond it."""
 
 __all__ = (
     "get_altitude_reference_from_show_specification",
@@ -116,8 +121,8 @@ def get_pad_height_offset_from_show_specification(
     pad heights were not measured.
 
     Raises:
-        ValueError: if the offset is not a sensible number, or if there is no
-            altitude reference that it could be relative to
+        ValueError: if the offset is not a number or too large, or if there
+            is no altitude reference that it could be relative to
     """
     offset = show.get("padHeightOffset")
     if offset is None:
@@ -125,9 +130,14 @@ def get_pad_height_offset_from_show_specification(
     if (
         isinstance(offset, bool)
         or not isinstance(offset, (int, float))
-        or not -10000 <= offset <= 10000
+        or not isfinite(offset)
     ):
         raise ValueError(f"Invalid pad height offset in show specification: {offset!r}")
+    if abs(offset) > MAX_PAD_HEIGHT_OFFSET:
+        raise ValueError(
+            f"Pad height offset of {offset:g} m is beyond the limit of "
+            f"{MAX_PAD_HEIGHT_OFFSET:g} m"
+        )
     if get_altitude_reference_from_show_specification(show) is None:
         raise ValueError("Pad height offset needs an altitude reference")
     return float(offset)
