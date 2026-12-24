@@ -31,6 +31,7 @@ __all__ = (
     "leader_writes",
     "plan_initiators",
     "read_initiators",
+    "stored_initiators",
     "stored_leaders",
 )
 
@@ -94,6 +95,14 @@ async def read_initiators(
 def stored_leaders(params: Mapping[str, Any]) -> tuple[int, ...]:
     """The leaders of rounds 1 to 3 in an anchor's parameters."""
     return tuple(int(params.get(name) or 0) for name in LEADER_PARAMS)
+
+
+def stored_initiators(params: Mapping[str, Any]) -> Optional[list[int]]:
+    """The UWB MACs of the further initiators in an anchor's parameters, in
+    round order; None while they are not known."""
+    if LEADER_PARAMS[0] not in params:
+        return None
+    return [mac for mac in stored_leaders(params) if mac]
 
 
 def leader_writes(

@@ -168,6 +168,9 @@ enables it.
     and can disturb the rounds when they range again: survey them too.
   - After `incomplete`, the same list or none sends the same commit again; a
     different list makes a new commit with the next survey ID.
+  - Each entry of `anchors` in `X-RTLS-INF` has the further initiators that
+    anchor stores in `initiators`: UWB MACs in round order, null while not
+    known.
 - **A height group is "about the same height".** With one height group in
   the frame its anchors share one height exactly: ranges within one plane
   cannot tell heights apart, and the survey is `planar`. With two or more,
