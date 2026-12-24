@@ -204,11 +204,23 @@ def _not_read(ext: "RtlsExtension", unread: Sequence[int]) -> Optional[str]:
     return f"{names[unread[0]]}: its stored survey could not be read"
 
 
+def _may_lack_references(ext: "RtlsExtension", system_id: int) -> bool:
+    """Whether a reference parameter of an anchor is not cached and its
+    firmware is not known to have none."""
+    device = ext._require_protocol().devices.get(system_id)
+    return device is None or any(
+        name not in device.params and not lacks_param(device, name)
+        for name in _REFERENCE_PARAMS
+    )
+
+
 async def _check_initiators(
     ext: "RtlsExtension", anchors: Sequence[Anchor], initiators: Sequence[int]
 ) -> None:
-    """Refuses further initiators an anchor would not take, before anything
-    is written: anchors that disagree on the list disturb each other's rounds.
+    """Refuses further initiators before anything is written: when an anchor
+    would not take them, as anchors that disagree on the list disturb each
+    other's rounds, or when it may have a reference parameter that was not
+    read, as the commit would then leave that reference out.
 
     Raises:
         CommitRefused: with the reason
@@ -217,6 +229,9 @@ async def _check_initiators(
     unread = await read_initiators(ext, list(names), timeout=_READ_TIMEOUT)
     if unread:
         raise CommitRefused(f"{names[unread[0]]}: its initiators could not be read")
+    for system_id, name in names.items():
+        if _may_lack_references(ext, system_id):
+            raise CommitRefused(f"{name}: its range references could not be read")
     reason = initiators_refusal(ext, anchors, initiators)
     if reason is not None:
         raise CommitRefused(reason)

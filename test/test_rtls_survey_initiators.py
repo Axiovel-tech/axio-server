@@ -288,6 +288,49 @@ async def test_what_an_anchor_would_not_take_is_refused_before_a_write(
     assert _stored(cell, 201, LEADER_PARAMS) == (0, 0, 0)
 
 
+async def test_a_reference_that_was_never_read_refuses_the_commit(cell, builder, hub):
+    # the server's list of 203 lacks it and the read before the commit is lost
+    device = cell.devices[203]
+    del cell.ext._protocol.devices[203].params["UWB_REF2_MM"]
+    handle = device.handle
+
+    def lossy(data):
+        device.read_requests.clear()
+        replies = handle(data)
+        return [] if "UWB_REF2_MM" in device.read_requests else replies
+
+    device.handle = lossy
+    answer = await commit(cell, builder, hub, reporting=(), initiators=[202])
+
+    assert (answer["result"], answer["reason"]) == (
+        "refused",
+        "RTLS anchor A2: its range references could not be read",
+    )
+    assert _leaders(cell) == dict.fromkeys(IDS, (0, 0, 0))
+    assert cell.locations == []
+
+    device.handle = handle
+    answer = await commit(cell, builder, hub, initiators=[202])
+
+    assert answer["result"] == "committed"
+    assert _stored(cell, 203, REFERENCES) == (_range_mm(202, 203), 0, 0)
+
+
+async def test_firmware_without_references_still_gets_the_initiators(
+    cell, builder, hub
+):
+    known = cell.ext._protocol.devices[203]
+    for name in REFERENCES:
+        del cell.devices[203].params[name]
+        del known.params[name]
+        known.param_count -= 1
+
+    answer = await commit(cell, builder, hub, initiators=[202])
+
+    assert answer["result"] == "committed"
+    assert _leaders(cell)[203] == (2, 0, 0)
+
+
 async def test_locked_anchors_refuse_initiators(cell, builder, hub):
     await cell.report([203], lock=1.0)
     answer = await commit(cell, builder, hub, reporting=(), initiators=[202])

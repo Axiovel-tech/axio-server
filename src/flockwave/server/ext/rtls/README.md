@@ -156,11 +156,12 @@ enables it.
   survey, so the references to any choice of initiators are measured already.
   After `committed`, other initiators need a new survey, as any change does.
   - The commit is refused before anything is written when an anchor does not
-    answer, has no such parameters, has an initiator in no responder row (or
-    in two) of its table, or has a block too short for the rounds. The commit
-    never changes `UWB_BLOCK_MS`: it must match on every tag and anchor and
-    sets the rate. Raise it before adding initiators. After removing some,
-    lower it, or the tags listen to empty rounds.
+    answer, has reference parameters that cannot be read, has too few
+    initiators, has an initiator in no responder row (or in two) of its table,
+    or has a block too short for the rounds. The commit never changes
+    `UWB_BLOCK_MS`: it must match on every tag and anchor and sets the rate.
+    Raise it before adding initiators. After removing some, lower it, or the
+    tags listen to empty rounds.
   - `survey.commit` then carries `initiators` as written and `leftOut`, the
     anchors of the time reference's table that are not in the group:
     `{mac, device}`, `device` null when not known. They keep their old list
