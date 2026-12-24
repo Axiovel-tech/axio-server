@@ -16,7 +16,7 @@ from .anchor_lock import AnchorView, anchor_views, lock_refusal
 if TYPE_CHECKING:
     from .extension import RtlsExtension
 
-__all__ = ("Anchor", "block_ms", "select_group", "step_order")
+__all__ = ("Anchor", "block_ms", "device_params", "select_group", "step_order")
 
 _BLOCK_PARAM = "UWB_BLOCK_MS"
 
@@ -32,7 +32,8 @@ class Anchor:
     boot_responder: bool
 
 
-def _params(ext: "RtlsExtension", system_id: int) -> dict[str, Any]:
+def device_params(ext: "RtlsExtension", system_id: int) -> dict[str, Any]:
+    """A live device's parameters as cached; none for an offline one."""
     from .extension import _decoded_device_params
 
     device = ext._require_protocol().devices.get(system_id)
@@ -43,7 +44,7 @@ def _slot(ext: "RtlsExtension", system_id: int) -> int:
     """An anchor's row in its own stored table; past every row without one."""
     from .extension import _anchor_index_for_device
 
-    index = _anchor_index_for_device(_params(ext, system_id))
+    index = _anchor_index_for_device(device_params(ext, system_id))
     return MAX_GROUP if index is None else index
 
 
@@ -77,7 +78,7 @@ def select_group(
         return [], reason
     anchors = []
     for view in group:
-        mac = _params(ext, view["systemId"]).get("UWB_MAC")
+        mac = device_params(ext, view["systemId"]).get("UWB_MAC")
         if mac is None:
             return [], f"{view['name']}: UWB_MAC not read yet"
         responder = view["role"] == "anchor-responder"
@@ -125,13 +126,13 @@ def _left_out(
     then leaves it out."""
     from .extension import _cell_id_from_params
 
-    cells = {_cell_id_from_params(_params(ext, system_id)) for system_id in group}
+    cells = {_cell_id_from_params(device_params(ext, system_id)) for system_id in group}
     names = [
         view["name"]
         for system_id, view in views.items()
         if system_id not in group
         and _must_take_part(view)
-        and _cell_id_from_params(_params(ext, system_id)) in cells
+        and _cell_id_from_params(device_params(ext, system_id)) in cells
     ]
     if not names:
         return None
@@ -147,7 +148,7 @@ def step_order(ext: "RtlsExtension", anchors: list[Anchor]) -> list[Anchor]:
     initiators = [anchor for anchor in anchors if not anchor.boot_responder]
     if len(initiators) != 1:
         return anchors
-    params = _params(ext, initiators[0].system_id)
+    params = device_params(ext, initiators[0].system_id)
     count = int(params.get("UWB_AN_COUNT", 0))
     table = [int(params.get(f"UWB_AN{i}_MAC", 0)) for i in range(count)]
     by_mac = {anchor.mac: anchor for anchor in anchors}
@@ -159,6 +160,8 @@ def step_order(ext: "RtlsExtension", anchors: list[Anchor]) -> list[Anchor]:
 def block_ms(ext: "RtlsExtension", anchors: list[Anchor]) -> int:
     """The longest block an anchor of the group stores, which sets how long
     a step may take; the slowest preset while none is read."""
-    blocks = [_params(ext, anchor.system_id).get(_BLOCK_PARAM) for anchor in anchors]
+    blocks = [
+        device_params(ext, anchor.system_id).get(_BLOCK_PARAM) for anchor in anchors
+    ]
     known = [int(block) for block in blocks if block is not None]
     return max(known) if known else max(RATE_PRESETS.values())
