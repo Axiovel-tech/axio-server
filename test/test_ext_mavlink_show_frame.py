@@ -7,15 +7,30 @@ import logging
 from types import SimpleNamespace
 
 from pytest import fixture, mark, raises
-from test_ext_mavlink_show_replace import CONFIG, FLAT, KINDS, SKYC_SHOW
-from trio import TooSlowError
+from test_ext_mavlink_show_replace import (
+    CONFIG,
+    FLAT,
+    KINDS,
+    SKYC_SHOW,
+    RecordingFTP,
+)
+from trio import TooSlowError, current_time, move_on_after, sleep_forever
 
 from flockwave.server.errors import NotSupportedError
+from flockwave.server.ext.mavlink import driver as driver_module
 from flockwave.server.ext.mavlink.driver import MAVLinkUAV
 from flockwave.server.ext.mavlink.enums import MAVCommand
 from flockwave.server.ext.mavlink.errors import ParameterNotFoundError
+from flockwave.server.ext.mavlink.show_slot import ShowUploadRefusedError
 
+VERSION = ("get", "SHOW_SLOT_VER")
 READ_BACK = ("get", "SHOW_PAD_OFS_Z")
+HEIGHT_READS = [READ_BACK, ("get", "SHOW_TKOFF_ERR_Z"), ("get", "SHOW_FOLLOW_ALT")]
+
+#: the calls of an upload up to its failure at the read-back
+UNTIL_READ_BACK = [VERSION, *HEIGHT_READS, ("slot",), ("command",), READ_BACK]
+#: the settings of an upload after the height step
+HEIGHT = {"amslReference": 100, "padHeightOffset": 0.31}
 
 
 class FakeDrone:
@@ -26,8 +41,23 @@ class FakeDrone:
         self.command: tuple = ()
         #: whether the firmware knows the USER_2 command
         self.supports_command = True
-        #: what a read of the offset gives; None: what the command carried
-        self.offset: float | Exception | None = None
+        #: what the drone answers to a parameter read
+        self.parameters: dict[str, float | Exception] = {
+            "SHOW_SLOT_VER": 1.0,
+            "SHOW_PAD_OFS_Z": 0.0,
+            "SHOW_TKOFF_ERR_Z": 0.15,
+            "SHOW_FOLLOW_ALT": 0.2,
+        }
+        #: what the read-back gives instead of what the command carried
+        self.read_back: float | Exception | None = None
+        #: what the operation of this name raises
+        self.failures: dict[str, BaseException] = {}
+        self.hangs = False
+
+    def _record(self, name):
+        self.calls.append((name,))
+        if name in self.failures:
+            raise self.failures[name]
 
     async def send_command_int(self, uav, command_id, *params):
         assert command_id == MAVCommand.USER_2
@@ -35,25 +65,38 @@ class FakeDrone:
         self.command = params
         if not self.supports_command:
             raise NotSupportedError
+        stored = params[1] if self.read_back is None else self.read_back
+        self.parameters["SHOW_PAD_OFS_Z"] = stored
         return True
 
     async def get_parameter(self, name, fetch=False):
         self.calls.append(("get", name))
-        if isinstance(self.offset, Exception):
-            raise self.offset
-        return self.command[1] if self.offset is None else self.offset
+        value = self.parameters[name]
+        if isinstance(value, Exception):
+            raise value
+        return value
 
     async def set_parameter(self, name, value):
         self.calls.append(("set", name))
 
-    async def replace_show(self, data):
-        self.calls.append(("slot",))
+    async def write_show_slot(self, ftp, data):
+        self._record("slot")
 
     async def configure_geofence(self, geofence):
-        self.calls.append(("geofence",))
+        self._record("geofence")
 
     async def reload_show(self):
-        self.calls.append(("reload",))
+        self._record("reload")
+        if self.hangs:
+            await sleep_forever()
+
+    async def remove_show(self):
+        self._record("remove")
+        if self.hangs:
+            await sleep_forever()
+
+    def get_last_message(self, type):
+        return SimpleNamespace(base_mode=0)
 
 
 @fixture
@@ -71,9 +114,21 @@ def uav(drone, monkeypatch) -> MAVLinkUAV:
             send_command_int=drone.send_command_int,
         ),
     )
-    monkeypatch.setattr(uav, "_replace_show_in_slot", drone.replace_show)
-    for name in ("get_parameter", "set_parameter", "configure_geofence", "reload_show"):
+    for name in (
+        "get_last_message",
+        "get_parameter",
+        "set_parameter",
+        "configure_geofence",
+        "reload_show",
+        "remove_show",
+    ):
         monkeypatch.setattr(uav, name, getattr(drone, name))
+    monkeypatch.setattr(driver_module, "write_show_slot", drone.write_show_slot)
+    monkeypatch.setattr(
+        driver_module.MAVFTP,
+        "for_uav",
+        classmethod(lambda cls, _, **_kwargs: RecordingFTP([])),
+    )
     return uav
 
 
@@ -93,13 +148,7 @@ async def test_pad_height_offset_goes_with_the_reference_and_is_read_back(
 
     assert drone.command[1] == offset
     assert drone.command[6] == 100500
-    assert drone.calls == [
-        ("slot",),
-        ("command",),
-        READ_BACK,
-        ("geofence",),
-        ("reload",),
-    ]
+    assert drone.calls == [*UNTIL_READ_BACK, ("geofence",), ("reload",)]
 
 
 @KINDS
@@ -111,7 +160,13 @@ async def test_without_pad_height_offset_nothing_is_read(
 
     assert drone.command[1] == 0
     assert drone.command[6] == encoded
-    assert drone.calls == [("slot",), ("command",), ("geofence",), ("reload",)]
+    assert drone.calls == [
+        VERSION,
+        ("slot",),
+        ("command",),
+        ("geofence",),
+        ("reload",),
+    ]
 
 
 @mark.parametrize("reference, encoded", [(1.001, 1001), (-1.001, -1001), (0, 0)])
@@ -123,32 +178,102 @@ async def test_altitude_reference_is_rounded_to_millimetres(
 
 
 async def test_single_precision_is_no_difference(uav, drone):
-    drone.offset = 0.3100000023841858
-    await upload(uav, "gdm", amslReference=100, padHeightOffset=0.31)
+    drone.read_back = 0.3100000023841858
+    await upload(uav, "gdm", **HEIGHT)
     assert drone.calls[-1] == ("reload",)
 
 
+@KINDS
+@mark.parametrize("name", [name for _, name in HEIGHT_READS])
+async def test_firmware_without_the_height_check_is_refused_before_the_write(
+    uav, drone, kind, name
+):
+    drone.parameters[name] = ParameterNotFoundError(name)
+
+    with raises(ShowUploadRefusedError, match=f"has no {name}") as info:
+        await upload(uav, kind, **HEIGHT)
+
+    assert info.value.code == "E_PAD_HEIGHT_UNSUPPORTED"
+    assert ("slot",) not in drone.calls and ("command",) not in drone.calls
+
+
+@mark.parametrize("name", ["SHOW_TKOFF_ERR_Z", "SHOW_FOLLOW_ALT"])
+@mark.parametrize("value", [0.0, -0.1, float("nan")])
+async def test_a_height_check_that_is_off_is_refused_before_the_write(
+    uav, drone, name, value
+):
+    drone.parameters[name] = value
+
+    with raises(ShowUploadRefusedError, match=f"{name} is .* above 0") as info:
+        await upload(uav, "gdm", **HEIGHT)
+
+    assert info.value.code == "E_PAD_HEIGHT_CHECK_OFF"
+    assert ("slot",) not in drone.calls
+
+
+async def test_a_lost_height_read_can_be_tried_again(uav, drone):
+    drone.parameters["SHOW_TKOFF_ERR_Z"] = TooSlowError()
+
+    with raises(RuntimeError, match="No reply .* SHOW_TKOFF_ERR_Z") as info:
+        await upload(uav, "gdm", **HEIGHT)
+
+    assert not isinstance(info.value, ShowUploadRefusedError)
+    assert ("slot",) not in drone.calls
+
+
 @mark.parametrize(
-    "found, error, reason",
+    "found, reason",
     [
-        (0.0, RuntimeError, "SHOW_PAD_OFS_Z = 0 m instead of 0.31 m"),
-        (
-            ParameterNotFoundError("SHOW_PAD_OFS_Z"),
-            NotSupportedError,
-            "firmware has no SHOW_PAD_OFS_Z",
-        ),
-        (TooSlowError(), RuntimeError, "No reply .* SHOW_PAD_OFS_Z"),
+        (0.0, "SHOW_PAD_OFS_Z = 0 m instead of 0.31 m"),
+        (TooSlowError(), "No reply .* SHOW_PAD_OFS_Z"),
     ],
 )
-async def test_a_drone_that_did_not_take_the_offset_is_not_reloaded(
-    uav, drone, found, error, reason
+async def test_a_drone_that_did_not_take_the_offset_is_left_without_a_show(
+    uav, drone, found, reason
 ):
-    drone.offset = found
+    drone.read_back = found
 
-    with raises(error, match=reason):
-        await upload(uav, "gdm", amslReference=100, padHeightOffset=0.31)
+    with raises(RuntimeError, match=reason):
+        await upload(uav, "gdm", **HEIGHT)
 
-    assert drone.calls == [("slot",), ("command",), READ_BACK]
+    assert drone.calls == [*UNTIL_READ_BACK, ("remove",)]
+
+
+@KINDS
+@mark.parametrize("step", ["geofence", "reload"])
+async def test_a_later_failure_leaves_the_drone_without_a_show(uav, drone, kind, step):
+    drone.failures[step] = RuntimeError("the first failure")
+    drone.failures["remove"] = RuntimeError("the second failure")
+
+    with raises(RuntimeError, match="the first failure"):
+        await upload(uav, kind, **HEIGHT)
+
+    assert drone.calls[-2:] == [(step,), ("remove",)]
+
+
+@KINDS
+async def test_without_offset_a_failure_does_not_remove_the_show(uav, drone, kind):
+    drone.failures["reload"] = RuntimeError("the first failure")
+
+    with raises(RuntimeError, match="the first failure"):
+        await upload(uav, kind, amslReference=100)
+
+    assert ("remove",) not in drone.calls
+
+
+async def test_a_cancelled_upload_removes_the_show_in_bounded_time(
+    uav, drone, autojump_clock, caplog
+):
+    drone.hangs = True
+    started = current_time()
+
+    with move_on_after(1) as scope:
+        await upload(uav, "gdm", **HEIGHT)
+
+    assert scope.cancelled_caught
+    assert drone.calls[-2:] == [("reload",), ("remove",)]
+    assert current_time() - started == 1 + driver_module.SHOW_REMOVAL_TIMEOUT
+    assert "could not remove it: no reply" in caplog.text
 
 
 @KINDS
@@ -174,6 +299,7 @@ async def test_old_firmware_is_configured_with_parameters(uav, drone):
     await upload(uav, "gdm")
 
     assert drone.calls == [
+        VERSION,
         ("slot",),
         ("command",),
         ("set", "SHOW_ORIGIN_LAT"),
@@ -188,6 +314,6 @@ async def test_old_firmware_refuses_a_reference(uav, drone):
     drone.supports_command = False
 
     with raises(NotSupportedError, match="AMSL"):
-        await upload(uav, "gdm", amslReference=100, padHeightOffset=0.0)
+        await upload(uav, "gdm", amslReference=100)
 
-    assert drone.calls == [("slot",), ("command",)]
+    assert drone.calls == [VERSION, ("slot",), ("command",)]

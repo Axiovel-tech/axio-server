@@ -168,6 +168,14 @@ autopilot is armed: three missed 1 Hz ArduPilot heartbeats, Control's default
 PAD_HEIGHT_OFFSET_PARAMETER = "SHOW_PAD_OFS_Z"
 """How much higher than planned the take-off pads of the fleet stand, in meters."""
 
+PAD_HEIGHT_SWITCH_PARAMETERS = ("SHOW_TKOFF_ERR_Z", "SHOW_FOLLOW_ALT")
+"""Parameters that turn off, when zero, the check of the pad height against the
+common reference and the fade of a height difference during the climb."""
+
+SHOW_REMOVAL_TIMEOUT = 10.0
+"""Seconds to try to remove the show after a failed upload; the failure is
+reported to the operator only after that."""
+
 nan = float("nan")
 """"Not a number" constant, used in some MAVLink messages to indicate a default
 value."""
@@ -3141,9 +3149,8 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
             await show_file.finalize()
             data = show_file.get_contents()
 
-        await self._replace_show_in_slot(data)
-        await self._configure_show_frame_and_reload(
-            coordinate_system, altitude_reference, geofence, pad_height_offset
+        await self._install_show(
+            data, coordinate_system, altitude_reference, geofence, pad_height_offset
         )
 
     async def upload_gdm_show(self, data: bytes, config: ShowSpecification) -> None:
@@ -3165,26 +3172,78 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         pad_height_offset = get_pad_height_offset_from_show_specification(config)
         geofence = get_geofence_configuration_from_show_specification(config)
 
-        await self._replace_show_in_slot(data)
-        await self._configure_show_frame_and_reload(
-            coordinate_system, altitude_reference, geofence, pad_height_offset
+        await self._install_show(
+            data, coordinate_system, altitude_reference, geofence, pad_height_offset
         )
 
-    async def _replace_show_in_slot(self, data: bytes) -> None:
+    async def _install_show(
+        self,
+        data: bytes,
+        coordinate_system: FlatEarthToGPSCoordinateTransformation,
+        altitude_reference: float | None,
+        geofence: GeofenceConfigurationRequest,
+        pad_height_offset: float | None,
+    ) -> None:
+        """Replaces the show on the drone, configures its frame and geofence
+        and reloads it.
+
+        With a pad height offset, a drone on which this fails after the file
+        was written is left without a show: its memory still holds the old
+        one, which would pass the pad height check against the new reference.
+        """
+        with_height = pad_height_offset is not None
+        await self._replace_show_in_slot(data, check_height_support=with_height)
+        try:
+            await self._configure_show_frame_and_reload(
+                coordinate_system, altitude_reference, geofence, pad_height_offset
+            )
+        except BaseException:
+            if with_height:
+                await self._try_to_remove_show()
+            raise
+
+    async def _try_to_remove_show(self) -> None:
+        """Removes the show from the drone after a failed upload, also when
+        the upload was cancelled; only logs when it cannot.
+        """
+        reason = "no reply"
+        with move_on_after(SHOW_REMOVAL_TIMEOUT, shield=True):
+            try:
+                await self.remove_show()
+                return
+            except Exception as ex:
+                reason = str(ex) or reason
+        self.driver.log.warning(
+            f"Upload failed and the previous show may still be loaded; could "
+            f"not remove it: {reason}",
+            extra={"id": log_id_for_uav(self)},
+        )
+
+    async def _replace_show_in_slot(
+        self, data: bytes, *, check_height_support: bool = False
+    ) -> None:
         """Replaces the show on the drone with the given `.skyb` or `.gdmb`
         file, in the drone's single show slot `/axio/show.bin` (see
         `show_slot.py` for the sequence and why).
 
+        Parameters:
+            data: the show file
+            check_height_support: whether to refuse a drone that would not
+                check the height of its take-off pad
+
         Raises:
-            ShowUploadRefusedError: if the drone is armed or its firmware does
-                not support the show slot; nothing has been written then.
-                Retrying cannot fix these.
+            ShowUploadRefusedError: if the drone is armed, its firmware does
+                not support the show slot or it would not check the height of
+                its pad; nothing has been written then. Retrying cannot fix
+                these.
             RuntimeError: if the drone's state or `SHOW_SLOT_VER` could not be
                 read; nothing has been written then either
         """
         self._ensure_disarmed_for_show_upload()
         await self._ensure_show_slot_supported()
-        # The version read can take several retries: check again before writing
+        if check_height_support:
+            await self._ensure_pad_height_checked()
+        # The reads can take several retries: check again before writing
         self._ensure_disarmed_for_show_upload()
 
         async with MAVFTP.use_for_uav(self) as ftp:
@@ -3365,33 +3424,54 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         # else
         await self.reload_show()
 
-    async def _verify_pad_height_offset(self, expected: float) -> None:
-        """Checks that the drone stored the pad height offset. Older firmware
-        acknowledges the command that carries it and ignores the offset.
+    async def _ensure_pad_height_checked(self) -> None:
+        """Refuses to go on unless the drone will check the height of its
+        take-off pad and fade a difference out during the climb.
 
         Raises:
-            NotSupportedError: if the firmware has no such parameter
+            ShowUploadRefusedError: if the firmware lacks a parameter that
+                this needs, or has it turned off
+            RuntimeError: if the drone did not answer
+        """
+        await self._read_pad_height_parameter(PAD_HEIGHT_OFFSET_PARAMETER)
+        for name in PAD_HEIGHT_SWITCH_PARAMETERS:
+            value = await self._read_pad_height_parameter(name)
+            # NaN is not above zero either
+            if not value > 0:
+                raise ShowUploadRefusedError(
+                    "E_PAD_HEIGHT_CHECK_OFF",
+                    f"{name} is {value:g} on this drone; it must be above 0 "
+                    f"for a show with a common height reference.",
+                )
+
+    async def _verify_pad_height_offset(self, expected: float) -> None:
+        """Checks that the drone stored the pad height offset it was sent.
+
+        Raises:
             RuntimeError: if the drone did not answer or holds another value
         """
         name = PAD_HEIGHT_OFFSET_PARAMETER
-        try:
-            actual = await self.get_parameter(name)
-        except ParameterNotFoundError:
-            raise NotSupportedError(
-                f"The firmware has no {name}: it cannot check the height of the "
-                f"take-off pad"
-            ) from None
-        except TooSlowError:
-            raise RuntimeError(
-                f"No reply from the drone when reading {name}; its firmware may "
-                f"not have it, or the link is bad"
-            ) from None
-
+        actual = await self._read_pad_height_parameter(name)
         # the drone stores it in single precision
         if not isclose(actual, expected, rel_tol=1e-6, abs_tol=1e-4):
             raise RuntimeError(
                 f"The drone holds {name} = {actual:g} m instead of {expected:g} m"
             )
+
+    async def _read_pad_height_parameter(self, name: str) -> float:
+        try:
+            return await self.get_parameter(name)
+        except ParameterNotFoundError:
+            raise ShowUploadRefusedError(
+                "E_PAD_HEIGHT_UNSUPPORTED",
+                f"This drone's firmware has no {name} parameter and cannot "
+                f"check the height of its take-off pad; update the firmware.",
+            ) from None
+        except TooSlowError:
+            raise RuntimeError(
+                f"No reply from the drone when reading {name}; check the link "
+                f"and try again."
+            ) from None
 
     async def wait_until_connected(self) -> None:
         """Waits until the UAV becomes connected (i.e. when we see the next
