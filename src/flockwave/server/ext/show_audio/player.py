@@ -5,7 +5,7 @@ scheduled show start (plus the configured offset) and plays it through.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from logging import Logger
 from math import inf
@@ -23,6 +23,7 @@ from .session import (
     Stream,
     open_output_stream,
 )
+from .sound_check import SilentOutput, create_test_tone
 from .timing import Phase, is_committed, playback_phase
 from .track import AudioTrack
 
@@ -30,6 +31,7 @@ __all__ = (
     "PlaybackCommittedError",
     "PlayerState",
     "ShowAudioPlayer",
+    "OutputTestRefusedError",
 )
 
 POLL_INTERVAL = 0.1
@@ -42,6 +44,9 @@ STOP_RELEASE = 1.0
 """An operator stop holds until the followed show start is cleared or moves
 further than this, in seconds; timecode re-anchoring moves it by far less."""
 
+TEST_LEAD = 1.0
+"""Time to open the output stream before a test starts to sound, in seconds."""
+
 
 class PlaybackCommittedError(RuntimeError):
     """Raised when a change would disturb music committed to a running show."""
@@ -50,6 +55,16 @@ class PlaybackCommittedError(RuntimeError):
         super().__init__(
             "Music is committed to the running show; stop it first "
             "with X-SHOW-AUDIO-STOP"
+        )
+
+
+class OutputTestRefusedError(RuntimeError):
+    """Raised when the audio output cannot be tested because of a show start."""
+
+    def __init__(self):
+        super().__init__(
+            "A show start is set; clear the start time or the authorization "
+            "to test the music"
         )
 
 
@@ -119,6 +134,7 @@ class ShowAudioPlayer:
         self._track: AudioTrack | None = None
         self._followed: float | None = None
         self._committed: _Target | None = None
+        self._test: _Target | None = None
         self._stopped_at: float | None = None
         self._finished_start_time: float | None = None
 
@@ -139,6 +155,7 @@ class ShowAudioPlayer:
         return {
             "track": self._track.json if self._track else None,
             "state": self._state.value,
+            "test": self._test is not None,
             "startTime": (
                 self._committed.start_time if self._committed else self._followed
             ),
@@ -177,6 +194,9 @@ class ShowAudioPlayer:
             self._log.warning("Show music stopped: the show start was aborted")
         if start_time != self._followed:
             self._followed = start_time
+            if start_time is not None and self._test is not None:
+                self._test = None
+                self._log.warning("Music test stopped: a show start was set")
             if self._stopped_at is not None and (
                 start_time is None or abs(start_time - self._stopped_at) > STOP_RELEASE
             ):
@@ -201,17 +221,48 @@ class ShowAudioPlayer:
         """
         self.ensure_not_committed()
         self._track = track
+        self._test = None
         self._error = None
         self._wake()
 
+    def test(self) -> None:
+        """Plays the track, or a test tone if there is none, right away on the
+        output of the show, until its end, `stop()` or a show start to follow.
+
+        Raises:
+            PlaybackCommittedError: if the music is committed to a show
+            OutputTestRefusedError: if a show start whose music has not finished is
+                followed
+        """
+        self.ensure_not_committed()
+        if self._followed is not None and self._finished_start_time != self._followed:
+            raise OutputTestRefusedError()
+
+        track = self._track
+        if track is None:
+            extra = self.extra_output
+            track = create_test_tone(2 if extra is None else min(2, extra.channel))
+        else:
+            # A track of its own, so that the show never takes over the test's
+            # stream, whose extra channel is silent, nor a test the show's
+            track = replace(track)
+        self._test = _Target(self._clock() + TEST_LEAD, 0, track)
+        self._error = None
+        self._log.info(f"Music test: {track.name!r}")
+        self._wake()
+
     def stop(self) -> None:
-        """Stops the playback now and keeps it stopped for the followed show
+        """Stops the playback now. Stopping a show's music keeps it stopped for the followed show
         start until that start is cleared or moves by more than
         `STOP_RELEASE`.
         """
         if self._session is not None:
             self._session.silenced = True
             self._log.warning("Show music stopped by the operator")
+        if self._test is not None:
+            self._test = None
+            self._wake()
+            return
         self._stopped_at = self._followed
         self._committed = None
         self._wake()
@@ -282,6 +333,8 @@ class ShowAudioPlayer:
     def _current_target(self) -> _Target | None:
         if self._committed is not None:
             return self._committed
+        if self._test is not None:
+            return self._test
         if (
             self._followed is None
             or self._track is None
@@ -324,6 +377,11 @@ class ShowAudioPlayer:
             if self._committed is None and point_of_no_return_s is not None:
                 wake_at = min(wake_at, target.start_time + point_of_no_return_s)
             return wake_at - now
+
+        if phase is Phase.OVER and target is self._test:
+            await self._close_session()
+            self._test = None
+            return 0
 
         if phase is Phase.OVER:
             if self._session is not None and self._session.started:
@@ -408,12 +466,15 @@ class ShowAudioPlayer:
                 self.on_change()
 
     async def _arm(self, target: _Target) -> float:
+        extra = self.extra_output
+        if extra is not None and target is self._test:
+            extra = SilentOutput(extra)
         try:
             session = PlaybackSession(
                 target.track,
                 target.start_time,
                 target.sample0_time,
-                extra=self.extra_output,
+                extra=extra,
             )
             stream = await self._open_stream(session, self._device)
         except Exception as ex:

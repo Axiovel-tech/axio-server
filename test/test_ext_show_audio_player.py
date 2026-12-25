@@ -9,6 +9,7 @@ from show_audio_support import EPOCH, encode, log, make_track, run_block
 from flockwave.server.ext.show_audio import extension as extension_module
 from flockwave.server.ext.show_audio.extension import ShowAudioExtension
 from flockwave.server.ext.show_audio.player import (
+    OutputTestRefusedError,
     PlaybackCommittedError,
     PlayerState,
     ShowAudioPlayer,
@@ -273,6 +274,126 @@ async def test_player_reports_output_errors_and_retries(output, player, autojump
     assert player.json["error"] is None
 
 
+# Output test
+
+
+async def test_output_test_plays_the_track_now_and_ends_with_it(
+    output, player, autojump_clock
+):
+    player.set_track(make_track(seconds=2))
+    player.test()
+    await sleep_until(0.5)
+    [stream] = output.open_streams
+    assert stream.session.track.samples is player.track.samples
+    assert player.json["test"] is True
+    assert player.json["startTime"] is None
+
+    run_block(stream.session, 100, wall=wall_clock() + 0.5)
+    assert stream.session.joined_at == approx(0.2)
+    await sleep_until(0.7)
+    assert player.state is PlayerState.PLAYING
+
+    await sleep_until(4)
+    assert output.open_streams == []
+    assert player.state is PlayerState.IDLE
+    assert player.json["test"] is False
+
+
+async def test_output_test_without_a_track_beeps_left_then_right(
+    output, player, autojump_clock
+):
+    player.set_track(None)
+    player.test()
+    await sleep_until(0.5)
+    [stream] = output.open_streams
+    track = stream.session.track
+    left, right = track.samples.T
+    second = track.sample_rate
+    assert left[:second].any() and not right[:second].any()
+    assert right[second : 2 * second].any() and not left[second : 2 * second].any()
+    assert player.json["track"] is None
+
+    player.stop()
+    await sleep_until(1)
+    assert output.open_streams == []
+    assert player.state is PlayerState.IDLE
+
+
+async def test_output_test_gives_way_to_a_show_start(output, player, autojump_clock):
+    player.test()
+    await sleep_until(2)
+    [test_stream] = output.open_streams
+
+    player.follow(EPOCH + 60)
+    await sleep_until(2.5)
+    assert test_stream.closed and output.open_streams == []
+    with raises(OutputTestRefusedError):
+        player.test()
+
+    await sleep_until(51)
+    with raises(PlaybackCommittedError):
+        player.test()
+    await sleep_until(55.5)
+    [stream] = output.open_streams
+    assert stream.session.sample0_time == EPOCH + 60
+
+
+async def test_output_test_is_possible_after_the_show_music_finished(
+    output, player, autojump_clock
+):
+    player.set_track(make_track(seconds=2))
+    player.follow(EPOCH + 10)
+    await sleep_until(10.1)
+    run_block(output.open_streams[0].session, 100, wall=wall_clock())
+    await sleep_until(13)
+
+    for start in (13, 20):
+        await sleep_until(start)
+        player.test()
+        await sleep_until(start + 0.5)
+        assert len(output.open_streams) == 1
+        player.stop()
+        await sleep_until(start + 1)
+        assert output.open_streams == []
+        assert player.state is PlayerState.FINISHED
+
+
+async def test_output_test_keeps_the_extra_channel_silent(
+    output, player, autojump_clock
+):
+    def create_writer(sample_rate):
+        raise AssertionError("a test must not write timecode")
+
+    player.extra_output = SimpleNamespace(
+        channel=2, lead_s=10.0, create_writer=create_writer
+    )
+    player.test()
+    await sleep_until(0.5)
+    [stream] = output.open_streams
+    assert stream.session.channels == 3
+    out = run_block(stream.session, 1000, wall=wall_clock() + 0.5)
+    assert out[:, 0].any() and not out[:, 2].any()
+
+
+async def test_show_does_not_take_over_the_stream_of_an_output_test(
+    output, player, autojump_clock
+):
+    player.extra_output = SimpleNamespace(
+        channel=2, lead_s=10.0, create_writer=lambda sample_rate: None
+    )
+    player.test()
+    await sleep_until(0.5)
+    [test_stream] = output.open_streams
+
+    # Within the arming lead, before the test sounds
+    player.follow(EPOCH + 8)
+    await sleep_until(0.7)
+    [stream] = output.open_streams
+    assert test_stream.closed
+    assert stream.session.extra is player.extra_output
+    assert stream.session.sample0_time == EPOCH + 8
+
+
 # Message handlers
 
 
@@ -424,3 +545,14 @@ async def test_changes_are_rejected_while_committed(extension):
     responses = await upload(extension, encode(0.25, 8000, "WAV"), 65536)
     assert responses[0]["type"] == "ACK-NAK"
     assert "committed" in responses[0]["reason"]
+
+
+async def test_output_test_is_rejected_while_a_start_is_set(extension):
+    hub = FakeHub()
+    assert extension._handle_TEST(message(), None, hub)["type"] == "ACK-ACK"
+    assert extension._handle_INF(message(), None, hub)["test"] is True
+
+    extension._player.follow(EPOCH + 60)
+    response = extension._handle_TEST(message(), None, hub)
+    assert response["type"] == "ACK-NAK"
+    assert "show start is set" in response["reason"]

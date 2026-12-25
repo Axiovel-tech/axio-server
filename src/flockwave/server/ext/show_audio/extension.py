@@ -17,7 +17,7 @@ from flockwave.server.ext.show.types import ShowExtensionAPI
 from flockwave.server.ext.signals import SignalsExtensionAPI
 
 from .ltc_output import LtcOutput
-from .player import PlaybackCommittedError, ShowAudioPlayer
+from .player import OutputTestRefusedError, PlaybackCommittedError, ShowAudioPlayer
 from .timing import followed_start_time
 from .track import TrackUpload, decode_track
 
@@ -81,6 +81,7 @@ class ShowAudioExtension(Extension):
             "X-SHOW-AUDIO-INF": self._handle_INF,
             "X-SHOW-AUDIO-SETCFG": self._handle_SETCFG,
             "X-SHOW-AUDIO-STOP": self._handle_STOP,
+            "X-SHOW-AUDIO-TEST": self._handle_TEST,
             "X-SHOW-AUDIO-UPLOAD": self._handle_UPLOAD,
         }
 
@@ -184,6 +185,14 @@ class ShowAudioExtension(Extension):
     def _handle_STOP(self, message: FlockwaveMessage, sender: Client, hub: MessageHub):
         assert self._player is not None
         self._player.stop()
+        return hub.acknowledge(message)
+
+    def _handle_TEST(self, message: FlockwaveMessage, sender: Client, hub: MessageHub):
+        assert self._player is not None
+        try:
+            self._player.test()
+        except (PlaybackCommittedError, OutputTestRefusedError) as ex:
+            return hub.reject(message, reason=str(ex))
         return hub.acknowledge(message)
 
     async def _handle_UPLOAD(
