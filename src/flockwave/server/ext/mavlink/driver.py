@@ -176,6 +176,11 @@ SHOW_REMOVAL_TIMEOUT = 10.0
 """Seconds to try to remove the show after a failed upload; the failure is
 reported to the operator only after that."""
 
+OLD_SHOW_REMOVED = (
+    "The old show was removed; this drone stays on the ground until you upload again."
+)
+OLD_SHOW_MAY_REMAIN = "The old show may still be on the drone."
+
 nan = float("nan")
 """"Not a number" constant, used in some MAVLink messages to indicate a default
 value."""
@@ -3187,30 +3192,40 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         """Replaces the show on the drone, configures its frame and geofence
         and reloads it.
 
-        With a pad height offset, a drone on which this fails after the file
-        was written is left without a show: its memory still holds the old
-        one, which would pass the pad height check against the new reference.
+        With a pad height offset, a disarmed drone on which this fails is left
+        without a show, also when nothing was written yet: the old one would
+        fly at a height the rest of the fleet no longer uses. The error says
+        whether that worked.
         """
         with_height = pad_height_offset is not None
-        await self._replace_show_in_slot(data, check_height_support=with_height)
         try:
+            await self._replace_show_in_slot(data, check_height_support=with_height)
             await self._configure_show_frame_and_reload(
                 coordinate_system, altitude_reference, geofence, pad_height_offset
             )
-        except BaseException:
+        except BaseException as ex:
             if with_height:
-                await self._try_to_remove_show()
+                removed = await self._try_to_remove_show()
+                if isinstance(ex, Exception):
+                    reason = (str(ex) or "Upload failed").rstrip(".")
+                    outcome = OLD_SHOW_REMOVED if removed else OLD_SHOW_MAY_REMAIN
+                    ex.args = (f"{reason}. {outcome}",)
             raise
 
-    async def _try_to_remove_show(self) -> None:
+    async def _try_to_remove_show(self) -> bool:
         """Removes the show from the drone after a failed upload, also when
-        the upload was cancelled; only logs when it cannot.
+        the upload was cancelled, but never from an armed drone; only logs
+        when it cannot.
+
+        Returns:
+            whether the drone confirmed the removal
         """
         reason = "no reply"
         with move_on_after(SHOW_REMOVAL_TIMEOUT, shield=True):
             try:
+                self._ensure_disarmed_for_show_upload()
                 await self.remove_show()
-                return
+                return True
             except Exception as ex:
                 reason = str(ex) or reason
         self.driver.log.warning(
@@ -3218,6 +3233,7 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
             f"not remove it: {reason}",
             extra={"id": log_id_for_uav(self)},
         )
+        return False
 
     async def _replace_show_in_slot(
         self, data: bytes, *, check_height_support: bool = False

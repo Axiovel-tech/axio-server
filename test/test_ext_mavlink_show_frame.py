@@ -19,7 +19,7 @@ from trio import TooSlowError, current_time, move_on_after, sleep_forever
 from flockwave.server.errors import NotSupportedError
 from flockwave.server.ext.mavlink import driver as driver_module
 from flockwave.server.ext.mavlink.driver import MAVLinkUAV
-from flockwave.server.ext.mavlink.enums import MAVCommand
+from flockwave.server.ext.mavlink.enums import MAVCommand, MAVModeFlag
 from flockwave.server.ext.mavlink.errors import ParameterNotFoundError
 from flockwave.server.ext.mavlink.show_slot import ShowUploadRefusedError
 
@@ -53,6 +53,8 @@ class FakeDrone:
         #: what the operation of this name raises
         self.failures: dict[str, BaseException] = {}
         self.hangs = False
+        #: whether the drone is armed at each look, the last one from then on
+        self.armed = [False]
 
     def _record(self, name):
         self.calls.append((name,))
@@ -96,7 +98,8 @@ class FakeDrone:
             await sleep_forever()
 
     def get_last_message(self, type):
-        return SimpleNamespace(base_mode=0)
+        armed = self.armed.pop(0) if len(self.armed) > 1 else self.armed[0]
+        return SimpleNamespace(base_mode=MAVModeFlag.SAFETY_ARMED.value if armed else 0)
 
 
 @fixture
@@ -114,6 +117,7 @@ def uav(drone, monkeypatch) -> MAVLinkUAV:
             send_command_int=drone.send_command_int,
         ),
     )
+    uav.notify_updated = lambda: None
     for name in (
         "get_last_message",
         "get_parameter",
@@ -251,11 +255,85 @@ async def test_a_later_failure_leaves_the_drone_without_a_show(uav, drone, kind,
     assert drone.calls[-2:] == [(step,), ("remove",)]
 
 
+def refuse_height(drone):
+    drone.parameters["SHOW_TKOFF_ERR_Z"] = 0.0
+
+
+def refuse_slot(drone):
+    drone.parameters["SHOW_SLOT_VER"] = 2.0
+
+
+def lose_reply(drone):
+    drone.parameters["SHOW_TKOFF_ERR_Z"] = TooSlowError()
+
+
+def fail_write(drone):
+    drone.failures["slot"] = RuntimeError("the write failed")
+
+
 @KINDS
-async def test_without_offset_a_failure_does_not_remove_the_show(uav, drone, kind):
+@mark.parametrize("fail", [refuse_height, refuse_slot, lose_reply, fail_write])
+async def test_a_refused_upload_leaves_the_drone_without_its_old_show(
+    uav, drone, kind, fail
+):
+    fail(drone)
+
+    with raises(RuntimeError) as info:
+        await upload(uav, kind, **HEIGHT)
+
+    assert drone.calls[-1] == ("remove",)
+    assert str(info.value).endswith(f". {driver_module.OLD_SHOW_REMOVED}")
+    refused = fail in (refuse_height, refuse_slot)
+    assert str(info.value).startswith("E_") == refused
+
+
+async def test_the_error_says_when_the_old_show_could_not_be_removed(
+    uav, drone, caplog
+):
+    refuse_height(drone)
+    drone.failures["remove"] = TooSlowError()
+
+    with raises(ShowUploadRefusedError) as info:
+        await upload(uav, "gdm", **HEIGHT)
+
+    assert info.value.code == "E_PAD_HEIGHT_CHECK_OFF"
+    assert str(info.value).endswith(f". {driver_module.OLD_SHOW_MAY_REMAIN}")
+    assert "could not remove it: no reply" in caplog.text
+
+
+@mark.parametrize("armed", [[True], [False, True]])
+async def test_an_armed_drone_keeps_its_show(uav, drone, armed):
+    refuse_height(drone)
+    drone.armed = armed
+
+    with raises(ShowUploadRefusedError) as info:
+        await upload(uav, "gdm", **HEIGHT)
+
+    assert ("remove",) not in drone.calls
+    assert str(info.value).endswith(f". {driver_module.OLD_SHOW_MAY_REMAIN}")
+
+
+@KINDS
+@mark.parametrize("fail", [refuse_slot, fail_write])
+async def test_without_offset_a_failure_does_not_remove_the_show(
+    uav, drone, kind, fail
+):
+    fail(drone)
+
+    with raises(RuntimeError) as info:
+        await upload(uav, kind, amslReference=100)
+
+    assert ("remove",) not in drone.calls
+    assert "old show" not in str(info.value)
+
+
+@KINDS
+async def test_without_offset_a_later_failure_does_not_remove_the_show(
+    uav, drone, kind
+):
     drone.failures["reload"] = RuntimeError("the first failure")
 
-    with raises(RuntimeError, match="the first failure"):
+    with raises(RuntimeError, match="^the first failure$"):
         await upload(uav, kind, amslReference=100)
 
     assert ("remove",) not in drone.calls
