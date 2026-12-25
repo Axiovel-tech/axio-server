@@ -5,7 +5,7 @@ scheduled show start (plus the configured offset) and plays it through.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from logging import Logger
 from math import inf
@@ -242,6 +242,10 @@ class ShowAudioPlayer:
         if track is None:
             extra = self.extra_output
             track = create_test_tone(2 if extra is None else min(2, extra.channel))
+        else:
+            # A track of its own, so that the show never takes over the test's
+            # stream, whose extra channel is silent, nor a test the show's
+            track = replace(track)
         self._test = _Target(self._clock() + TEST_LEAD, 0, track)
         self._error = None
         self._log.info(f"Music test: {track.name!r}")

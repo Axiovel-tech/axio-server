@@ -284,7 +284,7 @@ async def test_output_test_plays_the_track_now_and_ends_with_it(
     player.test()
     await sleep_until(0.5)
     [stream] = output.open_streams
-    assert stream.session.track is player.track
+    assert stream.session.track.samples is player.track.samples
     assert player.json["test"] is True
     assert player.json["startTime"] is None
 
@@ -373,6 +373,25 @@ async def test_output_test_keeps_the_extra_channel_silent(
     assert stream.session.channels == 3
     out = run_block(stream.session, 1000, wall=wall_clock() + 0.5)
     assert out[:, 0].any() and not out[:, 2].any()
+
+
+async def test_show_does_not_take_over_the_stream_of_an_output_test(
+    output, player, autojump_clock
+):
+    player.extra_output = SimpleNamespace(
+        channel=2, lead_s=10.0, create_writer=lambda sample_rate: None
+    )
+    player.test()
+    await sleep_until(0.5)
+    [test_stream] = output.open_streams
+
+    # Within the arming lead, before the test sounds
+    player.follow(EPOCH + 8)
+    await sleep_until(0.7)
+    [stream] = output.open_streams
+    assert test_stream.closed
+    assert stream.session.extra is player.extra_output
+    assert stream.session.sample0_time == EPOCH + 8
 
 
 # Message handlers
