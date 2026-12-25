@@ -423,6 +423,20 @@ class MAVFTPSession:
         return len(data)
 
 
+class _LinkRetryPolicy(AdaptiveExponentialBackoffPolicy):
+    """Keeps the longer timeout of a retried operation for the next ones.
+
+    The base class learns the round-trip time only from operations without
+    retries. On a link slower than the first timeout there would be none, and
+    every packet would be sent twice.
+    """
+
+    def notify_finished(self, retries_needed: int, rtt: float | None) -> None:
+        if retries_needed > 0:
+            self._set_base_timeout(self._next_timeout)
+        super().notify_finished(retries_needed, rtt)
+
+
 class MAVFTP:
     """A single MAVFTP connection to a PixHawk over a MAVLink connection."""
 
@@ -490,9 +504,7 @@ class MAVFTP:
         self._retry_policy = (
             retry_policy
             if retry_policy is not None
-            else AdaptiveExponentialBackoffPolicy(
-                max_retries=600, base_timeout=0.1, max_timeout=3
-            )
+            else _LinkRetryPolicy(max_retries=600, base_timeout=0.1, max_timeout=3)
         )
 
         self._path = PurePosixPath("/")
