@@ -44,6 +44,9 @@ __all__ = (
     "GeofenceType",
 )
 
+FENCE_UPLOAD_ATTEMPTS = 5
+"""How many times an areas upload is started before it is given up."""
+
 
 class GeofenceType(IntFlag):
     """Supported MAVLink-specific geofence types."""
@@ -269,10 +272,42 @@ class GeofenceManager:
         if not items:
             return
 
+        # The drone sends its final ACK only once, so a lost ACK looks the same
+        # as a lost transfer. Starting again is safe in both cases: a new
+        # MISSION_COUNT replaces an unfinished upload, and the stored fence
+        # changes only when all items have arrived.
+        for attempt in range(1, FENCE_UPLOAD_ATTEMPTS + 1):
+            try:
+                await self._upload_fence_items(items)
+                return
+            except TooSlowError:
+                if attempt == FENCE_UPLOAD_ATTEMPTS:
+                    raise
+            except MissionAcknowledgmentError as ex:
+                if ex.result == MAVMissionResult.NO_SPACE:
+                    raise RuntimeError(
+                        "No space left on the UAV for geofence"
+                    ) from None
+                # ERROR is also the reply to an item that arrives twice, after
+                # the drone has finished the upload
+                if attempt < FENCE_UPLOAD_ATTEMPTS and ex.result in (
+                    MAVMissionResult.OPERATION_CANCELLED,
+                    MAVMissionResult.ERROR,
+                ):
+                    continue
+                if ex.result == MAVMissionResult.OPERATION_CANCELLED:
+                    raise RuntimeError(
+                        "Geofence upload cancelled by UAV (possibly due to timeout)"
+                    ) from None
+                raise
+
+    async def _upload_fence_items(self, items: list[tuple[int, dict]]) -> None:
+        """Runs one fence upload transaction from MISSION_COUNT to the final ACK."""
         num_items = len(items)
         mission_type = MAVMissionType.FENCE
 
         index = None
+        num_sent = 0
         finished = False
         suppress_next_message = False
 
@@ -302,6 +337,7 @@ class GeofenceManager:
                 params.update(kwds)
                 message = spec.mission_item_int(**params)
                 should_resend = False
+                num_sent = max(num_sent, index + 1)
 
             # Drone must respond with requesting the next item (or asking
             # to repeat the current one), or by sending an ACK or NAK. We should
@@ -321,36 +357,34 @@ class GeofenceManager:
             # the responsibility of the drone to request them again if our
             # reply got lost), but we assume that the upload timed out if
             # we haven't received an ACK or the next request from the drone
-            # in five seconds.
+            # in three seconds; it repeats a request every second.
             while True:
                 try:
                     reply = await self._send_and_wait_for_message_or_ack(
                         mission_type,
                         message,
                         expected_reply,
-                        timeout=1.5 if should_resend else 5,
+                        timeout=1.5 if should_resend else 3,
                         retries=5 if should_resend else 0,
                         suppress_sending=suppress_next_message,
                     )
                     suppress_next_message = False
 
-                    if reply is None:
+                    if reply is None and num_sent == num_items:
                         # Final ACK received
                         finished = True
-                    else:
+                    elif reply is not None and reply.seq < min(num_sent + 1, num_items):
                         # Drone requested another item
                         index = reply.seq
+                    else:
+                        # The reply belongs to an earlier upload, maybe of
+                        # another fence. Announce ours again; the drone then
+                        # drops the items that it has collected so far.
+                        index = None
+                        num_sent = 0
 
                 except MissionAcknowledgmentError as ex:
-                    if ex.result == MAVMissionResult.NO_SPACE:
-                        raise RuntimeError(
-                            "No space left on the UAV for geofence"
-                        ) from None
-                    elif ex.result == MAVMissionResult.OPERATION_CANCELLED:
-                        raise RuntimeError(
-                            "Geofence upload cancelled by UAV (possibly due to timeout)"
-                        ) from None
-                    elif ex.result == MAVMissionResult.INVALID_SEQUENCE:
+                    if ex.result == MAVMissionResult.INVALID_SEQUENCE:
                         # This can happen if packets are delivered out-of-order.
                         # In this case, we just wait for the next request from
                         # the drone.
