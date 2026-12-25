@@ -397,8 +397,20 @@ async def _remove_if_present(ftp: MAVFTP, path: str) -> None:
     try:
         await ftp.rm(path)
     except OperationNotAcknowledgedError as ex:
-        if ex.code != MAVFTPErrorCode.FILE_NOT_FOUND:
+        if not _is_missing_file_error(ex):
             raise
+
+
+def _is_missing_file_error(ex: OperationNotAcknowledgedError) -> bool:
+    """Whether the flight controller reported that the file does not exist.
+
+    ArduPilot translates its replies from a process-wide errno on ChibiOS, which
+    other threads overwrite, so a missing file can also come back as a generic
+    failure with errno 0 or 34 (ERANGE). Neither is an error of a file removal.
+    """
+    return ex.code == MAVFTPErrorCode.FILE_NOT_FOUND or (
+        ex.code == MAVFTPErrorCode.FAIL_ERRNO and ex.errno in (0, 34)
+    )
 
 
 def _update_retry_policy() -> RetryPolicy:

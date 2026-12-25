@@ -406,16 +406,28 @@ async def test_installed_version_preserves_an_unknown_git_hash() -> None:
     assert installed.git_hash == ""
 
 
-async def test_marker_cleanup_ignores_only_missing_files() -> None:
+@pytest.mark.parametrize(
+    ("code", "errno"),
+    [
+        (MAVFTPErrorCode.FILE_NOT_FOUND, None),
+        (MAVFTPErrorCode.FAIL_ERRNO, 0),
+        (MAVFTPErrorCode.FAIL_ERRNO, 34),
+    ],
+)
+async def test_marker_cleanup_ignores_missing_files(code, errno) -> None:
     missing = SimpleNamespace(
-        rm=AsyncMock(
-            side_effect=OperationNotAcknowledgedError(MAVFTPErrorCode.FILE_NOT_FOUND)
-        )
+        rm=AsyncMock(side_effect=OperationNotAcknowledgedError(code, errno))
     )
     await _remove_if_present(cast(MAVFTP, missing), PART_PATH)
 
+
+@pytest.mark.parametrize(
+    ("code", "errno"),
+    [(MAVFTPErrorCode.FAIL, None), (MAVFTPErrorCode.FAIL_ERRNO, 5)],
+)
+async def test_marker_cleanup_reports_real_failures(code, errno) -> None:
     denied = SimpleNamespace(
-        rm=AsyncMock(side_effect=OperationNotAcknowledgedError(MAVFTPErrorCode.FAIL))
+        rm=AsyncMock(side_effect=OperationNotAcknowledgedError(code, errno))
     )
     with pytest.raises(OperationNotAcknowledgedError):
         await _remove_if_present(cast(MAVFTP, denied), PART_PATH)

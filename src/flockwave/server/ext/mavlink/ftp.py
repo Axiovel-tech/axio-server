@@ -183,6 +183,7 @@ class OperationNotAcknowledgedError(MAVFTPError):
 
         super().__init__(message)
         self.code = code
+        self.errno = errno
         self.opcode = operation
 
 
