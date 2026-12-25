@@ -362,11 +362,15 @@ class ArduPilotUpdateBackend:
         raise UpdateResultIndeterminateError(code, f"{detail}; {pending}")
 
     async def _remove_pending(self, ftp: MAVFTP) -> bool:
-        """Remove every image the bootloader would act on at a later power-on."""
+        """Remove every image the bootloader would act on at a later power-on.
+
+        Returns whether the flight controller confirmed that none is left.
+        """
+        confirmed = True
         try:
             with trio.fail_after(self._configuration.result_timeout):
                 for path in PENDING_PATHS:
-                    await _remove_if_present(ftp, path)
+                    confirmed = await _remove_if_present(ftp, path) and confirmed
         except Exception:
             log.warning(
                 "Failed to remove a pending ArduPilot OTA image",
@@ -374,7 +378,7 @@ class ArduPilotUpdateBackend:
                 extra={"id": self._uav.id},
             )
             return False
-        return True
+        return confirmed
 
 
 class UpdateOperationError(RuntimeError):
@@ -393,12 +397,23 @@ class UpdateResultIndeterminateError(UpdateOperationError):
     """A committed update whose terminal bootloader result is not observable."""
 
 
-async def _remove_if_present(ftp: MAVFTP, path: str) -> None:
+async def _remove_if_present(ftp: MAVFTP, path: str) -> bool:
+    """Remove a file that may not exist.
+
+    Returns whether the flight controller confirmed that the file is gone. It is
+    unconfirmed after a generic failure with errno 0 or 34 (ERANGE): ArduPilot
+    translates its replies from a process-wide errno on ChibiOS, which other
+    threads overwrite, so this is most likely a missing file.
+    """
     try:
         await ftp.rm(path)
     except OperationNotAcknowledgedError as ex:
-        if ex.code != MAVFTPErrorCode.FILE_NOT_FOUND:
-            raise
+        if ex.code == MAVFTPErrorCode.FILE_NOT_FOUND:
+            return True
+        if ex.code == MAVFTPErrorCode.FAIL_ERRNO and ex.errno in (0, 34):
+            return False
+        raise
+    return True
 
 
 def _update_retry_policy() -> RetryPolicy:
