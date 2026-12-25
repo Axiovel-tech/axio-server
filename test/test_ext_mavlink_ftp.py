@@ -55,7 +55,31 @@ async def test_mavftp_learns_the_round_trip_time_of_a_slow_link(
         await ftp.crc32("/show.bin")
 
     assert len(first_sent_at) == 20
-    assert packets_sent <= 22
+    assert packets_sent <= 23
+
+
+async def test_mavftp_does_not_slow_down_after_a_single_lost_packet(
+    autojump_clock,
+) -> None:
+    sent_at: list[float] = []
+
+    async def sender(packet, **kwargs):
+        sent_at.append(trio.current_time())
+        await trio.sleep(3600 if len(sent_at) == 11 else 0.02)
+        request = packet[1]["payload"]
+        reply = MAVFTPMessage(MAVFTPOpCode.ACK, data=b"\0\0\0\0")
+        sequence = (request[0] | request[1] << 8) + 1
+        return SimpleNamespace(payload=reply.encode(sequence % 65536))
+
+    ftp = MAVFTP(cast(UAVBoundPacketSenderFn, sender))
+    policy = ftp._retry_policy
+    for _ in range(10):
+        await ftp.crc32("/show.bin")
+    learned = policy.notify_start()
+    await ftp.crc32("/show.bin")
+
+    assert len(sent_at) == 12
+    assert policy.notify_start() == learned
 
 
 async def test_mavftp_rename_uses_two_nul_separated_paths() -> None:

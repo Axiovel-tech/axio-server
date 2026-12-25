@@ -424,16 +424,21 @@ class MAVFTPSession:
 
 
 class _LinkRetryPolicy(AdaptiveExponentialBackoffPolicy):
-    """Keeps the longer timeout of a retried operation for the next ones.
+    """Keeps the longer timeout when two operations in a row needed retries.
 
     The base class learns the round-trip time only from operations without
     retries. On a link slower than the first timeout there would be none, and
-    every packet would be sent twice.
+    every packet would be sent twice. A single retry is more likely a lost
+    packet, after which a longer timeout would only slow down the transfer.
     """
 
+    _last_was_retried: bool = False
+
     def notify_finished(self, retries_needed: int, rtt: float | None) -> None:
-        if retries_needed > 0:
+        retried = retries_needed > 0
+        if retried and self._last_was_retried:
             self._set_base_timeout(self._next_timeout)
+        self._last_was_retried = retried
         super().notify_finished(retries_needed, rtt)
 
 
