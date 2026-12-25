@@ -19,16 +19,16 @@ from weakref import WeakKeyDictionary
 from trio import (
     TASK_STATUS_IGNORED,
     CapacityLimiter,
+    Event,
     MemorySendChannel,
     TooSlowError,
     WouldBlock,
     current_time,
+    move_on_after,
     open_memory_channel,
     open_nursery,
     sleep,
 )
-from trio.lowlevel import ParkingLot
-from trio_util import periodic
 
 from flockwave.server.model import UAV
 
@@ -196,7 +196,8 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
 
     - maintains a current show configuration and takeoff time
     - broadcasts messages containing the current takeoff time and authorization
-      scope periodically (typically at 1 Hz)
+      scope periodically (typically at 1 Hz, more often shortly before the
+      takeoff) and when they change before the takeoff
     - watches UAVs and sends individual configuration messages to them if they
       did not respond to broadcast requests in time
 
@@ -221,9 +222,9 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
     _log: Logger | None = None
     """The logger that the takeoff manager uses to log events."""
 
-    _parking_lot: ParkingLot
-    """Low-level task coordination primitive that manages the execution of
-    background tasks performed by this object.
+    _changed: Event
+    """Set, and replaced, when a change has to be broadcast without waiting for
+    the next periodic broadcast.
     """
 
     _start_time: float | None = None
@@ -254,6 +255,20 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
     basis. Used for rate-limiting the individual configuration requests.
     """
 
+    broadcast_period: float = 1
+    """Number of seconds between consecutive broadcasts."""
+
+    fast_broadcast_period: float = 0.2
+    """Number of seconds between consecutive broadcasts shortly before the
+    takeoff, and the least at any time: a timecode that is being moved around
+    may change the start time with every frame.
+    """
+
+    fast_broadcast_lead: float = 15
+    """Number of seconds before the takeoff when the broadcasts become more
+    frequent; they slow down again at the takeoff.
+    """
+
     unicast_cooldown_period: float = 3
     """Number of seconds to wait between consecutive attempts to configure a
     drone via unicast requests.
@@ -275,7 +290,7 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
         self._log = log
 
         self._limiter = capacity_limiter or CapacityLimiter(5)
-        self._parking_lot = ParkingLot()
+        self._changed = Event()
         self._uavs_to_update = set()
         self._uavs_last_updated_at = WeakKeyDictionary()
         self._start_agreement_due = []
@@ -374,8 +389,9 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
         """Notifies the manager that the scheduled takeoff configuration has
         changed.
         """
+        if self._config is None or self._is_in_the_future(self._start_time):
+            self._broadcast_soon()
         self._config = config
-        self._parking_lot.unpark_all()
         self._trigger_uav_updates_soon()
 
     def notify_start_time_changed(self, start_time: float | None) -> None:
@@ -384,8 +400,35 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
         start time manually, but it may also be related to the adjustment of
         some other clock that the show clock is synchronized to.
         """
+        if self._is_in_the_future(self._start_time) or self._is_in_the_future(
+            start_time
+        ):
+            self._broadcast_soon()
         self._start_time = start_time
         self._trigger_uav_updates_soon()
+
+    @staticmethod
+    def _is_in_the_future(start_time: float | None) -> bool:
+        return start_time is not None and start_time > time()
+
+    def _broadcast_soon(self) -> None:
+        self._changed.set()
+        self._changed = Event()
+
+    async def _wait_for_next_broadcast(self, changed: Event) -> None:
+        """Waits until the next broadcast is due.
+
+        Parameters:
+            changed: the change event, taken before the last broadcast
+        """
+        await sleep(self.fast_broadcast_period)
+        start_time = self._start_time
+        if (
+            start_time is None
+            or not 0 < start_time - time() <= self.fast_broadcast_lead
+        ):
+            with move_on_after(self.broadcast_period - self.fast_broadcast_period):
+                await changed.wait()
 
     async def run(self, *, task_status=TASK_STATUS_IGNORED) -> None:
         """Background task that checks the scheduled start times on the UAVs
@@ -414,11 +457,12 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
             task_status.started()
 
             async with queue_tx:
-                async for _ in periodic(1):
+                while True:
+                    changed = self._changed
                     config = self._config
                     if not config:
                         # No scheduled takeoff config yet, wait for one
-                        await self._parking_lot.park()
+                        await changed.wait()
                         continue
 
                     # Figure out what the desired takeoff time and the auth flag
@@ -488,6 +532,8 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
                                 )
                         else:
                             self._uavs_to_update.add(uav)
+
+                    await self._wait_for_next_broadcast(changed)
 
     async def _process_uavs_scheduled_for_updates(
         self, *, task_status=TASK_STATUS_IGNORED
