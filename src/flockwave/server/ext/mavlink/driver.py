@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -524,7 +524,7 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         gdmb: str,
         showHash: str,  # noqa: N803 (Flockwave keyword argument)
         config: ShowSpecification,
-    ):
+    ) -> ProgressEvents[str]:
         """Handles a `.gdm` show upload request for the given UAV.
 
         The `.gdmb` arrives precompiled and certified by the trajectory engine;
@@ -542,12 +542,14 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         """
         try:
             data, summary = decode_gdm_upload_request(gdmb, showHash)
-            await uav.upload_gdm_show(data, config)
+            async with aclosing(uav.upload_gdm_show(data, config)) as events:
+                async for progress in events:
+                    yield progress
         except Exception as ex:
             self.log.error(str(ex), extra={"id": log_id_for_uav(uav)})
             raise
 
-        return (
+        yield (
             f"Uploaded .gdmb ({summary.size} bytes, show "
             f"{summary.show_hash.hex()[:12]})"
         )
@@ -3136,12 +3138,15 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
             await show_file.finalize()
             data = show_file.get_contents()
 
-        await self._replace_show_in_slot(data)
+        async for _ in self._replace_show_in_slot(data):
+            pass
         await self._configure_show_frame_and_reload(
             coordinate_system, altitude_reference, geofence
         )
 
-    async def upload_gdm_show(self, data: bytes, config: ShowSpecification) -> None:
+    async def upload_gdm_show(
+        self, data: bytes, config: ShowSpecification
+    ) -> ProgressEvents[None]:
         """Uploads a validated `.gdmb` to the drone's show slot, then
         configures the show frame and the geofence and reloads the show, as
         `upload_show()` does for `.skyb`.
@@ -3159,12 +3164,14 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         altitude_reference = get_altitude_reference_from_show_specification(config)
         geofence = get_geofence_configuration_from_show_specification(config)
 
-        await self._replace_show_in_slot(data)
+        async with aclosing(self._replace_show_in_slot(data)) as events:
+            async for progress in events:
+                yield progress
         await self._configure_show_frame_and_reload(
             coordinate_system, altitude_reference, geofence
         )
 
-    async def _replace_show_in_slot(self, data: bytes) -> None:
+    async def _replace_show_in_slot(self, data: bytes) -> ProgressEvents[None]:
         """Replaces the show on the drone with the given `.skyb` or `.gdmb`
         file, in the drone's single show slot `/axio/show.bin` (see
         `show_slot.py` for the sequence and why).
@@ -3182,7 +3189,9 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         self._ensure_disarmed_for_show_upload()
 
         async with MAVFTP.use_for_uav(self) as ftp:
-            await write_show_slot(ftp, data)
+            async with aclosing(write_show_slot(ftp, data)) as events:
+                async for progress in events:
+                    yield progress
 
     def _ensure_disarmed_for_show_upload(self) -> None:
         """Refuses a show upload unless the latest heartbeat says that the
