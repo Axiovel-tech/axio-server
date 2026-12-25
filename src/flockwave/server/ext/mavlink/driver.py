@@ -197,14 +197,6 @@ ArduPilot queues its text messages, so the reason may arrive after the
 acknowledgment."""
 
 STATUS_TEXT_HISTORY = 16
-
-STATUS_TEXT_CHUNK_LENGTH = 50
-"""Length of the text field of a STATUSTEXT message; a chunk this long may be
-followed by more chunks of the same text."""
-
-STATUS_TEXT_CHUNK_WAIT = 0.2
-"""How long to wait, in seconds, for the next chunk of a refusal reason whose
-last chunk was full."""
 """Number of recent STATUSTEXT messages kept per drone to explain refusals."""
 
 EKF_STATUS_REPORT_MAX_AGE = 3.0
@@ -1815,9 +1807,6 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         self._status_texts: deque[tuple[float, int, str]] = deque(
             maxlen=STATUS_TEXT_HISTORY
         )
-        self._status_text_chunk: tuple[int, int] | None = None
-        """ID and sequence number of the last STATUSTEXT chunk of a long text
-        that may still continue (the chunk was full), or ``None``."""
         self._status_text_arrived = Event()
 
         self.notify_updated = None  # type: ignore
@@ -2957,32 +2946,12 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         """
         self._mavlink_version = 2
 
-    def notify_status_text(
-        self, text: str, severity: int, *, chunk_id: int = 0, chunk_seq: int = 0
-    ) -> None:
+    def notify_status_text(self, text: str, severity: int) -> None:
         """Notifies the UAV state object that the drone sent a STATUSTEXT
-        message. Recent ones explain refused commands; a position-loss landing
-        raises the position error until the drone disarms.
-
-        ArduPilot sends a text longer than 50 characters as several messages
-        sharing a non-zero ``chunk_id``, numbered by ``chunk_seq``; the chunks
-        are joined into one text here.
+        message, joined from its chunks. Recent ones explain refused commands;
+        a position-loss landing raises the position error until the drone
+        disarms.
         """
-        previous = self._status_text_chunk
-        previous_text = ""
-        if (
-            chunk_id
-            and chunk_seq > 0
-            and previous == (chunk_id, chunk_seq - 1)
-            and self._status_texts
-        ):
-            _, severity, previous_text = self._status_texts.pop()
-            text = previous_text + text
-        self._status_text_chunk = (
-            (chunk_id, chunk_seq)
-            if chunk_id and len(text) - len(previous_text) >= STATUS_TEXT_CHUNK_LENGTH
-            else None
-        )
         self._status_texts.append((monotonic(), severity, text))
         event, self._status_text_arrived = self._status_text_arrived, Event()
         event.set()
@@ -3016,12 +2985,6 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
                 while reason is None:
                     await self._status_text_arrived.wait()
                     reason = self._last_warning_text_since(since)
-
-        # The reason may be the first chunk of a longer text: wait for the rest
-        with move_on_after(STATUS_TEXT_CHUNK_WAIT):
-            while reason is not None and self._status_text_chunk is not None:
-                await self._status_text_arrived.wait()
-                reason = self._last_warning_text_since(since)
 
         if reason:
             raise error.__class__(f"{error} ({reason})") from None
