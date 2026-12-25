@@ -407,18 +407,18 @@ async def test_installed_version_preserves_an_unknown_git_hash() -> None:
 
 
 @pytest.mark.parametrize(
-    ("code", "errno"),
+    ("code", "errno", "confirmed"),
     [
-        (MAVFTPErrorCode.FILE_NOT_FOUND, None),
-        (MAVFTPErrorCode.FAIL_ERRNO, 0),
-        (MAVFTPErrorCode.FAIL_ERRNO, 34),
+        (MAVFTPErrorCode.FILE_NOT_FOUND, None, True),
+        (MAVFTPErrorCode.FAIL_ERRNO, 0, False),
+        (MAVFTPErrorCode.FAIL_ERRNO, 34, False),
     ],
 )
-async def test_marker_cleanup_ignores_missing_files(code, errno) -> None:
+async def test_marker_cleanup_ignores_missing_files(code, errno, confirmed) -> None:
     missing = SimpleNamespace(
         rm=AsyncMock(side_effect=OperationNotAcknowledgedError(code, errno))
     )
-    await _remove_if_present(cast(MAVFTP, missing), PART_PATH)
+    assert await _remove_if_present(cast(MAVFTP, missing), PART_PATH) is confirmed
 
 
 @pytest.mark.parametrize(
@@ -600,6 +600,28 @@ async def test_unfinished_flash_result_reports_an_image_it_cannot_remove(
             {"exc_info": True, "extra": {"id": "1"}},
         )
     ]
+
+
+async def test_unfinished_flash_result_reports_an_unconfirmed_removal(
+    monkeypatch, autojump_clock
+) -> None:
+    uav = FakeUAV(1177)
+
+    class StaleErrnoFTP(MarkerFTP):
+        async def rm(self, path: str) -> None:
+            self.removed.append(path)
+            if path == "/ardupilot.abin":
+                raise OperationNotAcknowledgedError(MAVFTPErrorCode.FAIL_ERRNO, 0)
+
+    ftp = StaleErrnoFTP({"ardupilot-verify.abin"})
+    monkeypatch.setattr(MAVFTP, "for_uav", lambda *_args, **_kwargs: ftp)
+    backend = ArduPilotUpdateBackend(cast(MAVLinkUAV, uav))
+    with pytest.raises(UpdateResultIndeterminateError) as raised:
+        await backend.verify_flash_result()
+    assert str(raised.value).endswith(
+        "an image may still be pending and install at the next power-on"
+    )
+    assert ftp.removed == list(PENDING_PATHS)
 
 
 async def test_pending_image_removal_is_bounded_by_the_result_timeout(
