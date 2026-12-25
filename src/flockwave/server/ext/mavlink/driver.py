@@ -1218,9 +1218,14 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             channel=channel,
         )
 
-        # A drone that missed either broadcast gets both on its own address
+        # A drone that missed either broadcast gets both on its own address.
+        # A drone that stopped its motors but cannot power itself off did all
+        # that it can do, so it counts as stopped
         acks = {
-            uav: shutdown_acks[uav]
+            uav: MAVResult.ACCEPTED
+            if disarm_acks[uav] == MAVResult.ACCEPTED
+            and shutdown_acks[uav] == MAVResult.UNSUPPORTED
+            else shutdown_acks[uav]
             if disarm_acks[uav] == MAVResult.ACCEPTED
             else disarm_acks[uav]
             for uav in uavs
@@ -1242,13 +1247,20 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             uav, start=False, force=True, transport=transport
         )
 
-        if not await self.send_command_long(
-            uav,
-            MAVCommand.PREFLIGHT_REBOOT_SHUTDOWN,
-            2,  # shutdown autopilot
-            param6=RebootShutdownConditions.FORCE,
-            channel=channel,
-        ):
+        try:
+            success = await self.send_command_long(
+                uav,
+                MAVCommand.PREFLIGHT_REBOOT_SHUTDOWN,
+                2,  # shutdown autopilot
+                param6=RebootShutdownConditions.FORCE,
+                channel=channel,
+            )
+        except NotSupportedError:
+            # The motors are stopped, and the drone cannot power itself off:
+            # it did all that it can do
+            return
+
+        if not success:
             raise RuntimeError("Failed to send shutdown command to autopilot")
 
     async def _send_takeoff_signal_single(
