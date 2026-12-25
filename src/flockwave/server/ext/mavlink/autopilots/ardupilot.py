@@ -42,7 +42,7 @@ from ..enums import (
     MAVSysStatusSensor,
     MAVType,
 )
-from ..errors import UnknownFlightModeError
+from ..errors import ParameterNotFoundError, UnknownFlightModeError
 from ..ftp import MAVFTP
 from ..fw_upload import FirmwareUpdateResult, FirmwareUpdateTarget
 from ..geofence import GeofenceManager, GeofenceType
@@ -567,13 +567,21 @@ class ArduPilot(Autopilot):
             await uav.set_parameter(
                 "BATT_CRT_VOLT", configuration.critical_battery_voltage
             )
+        # ArduCopter 4.7 renamed RTL_ALT [cm] to RTL_ALT_M [m] and RTL_SPEED
+        # [cm/s] to RTL_SPEED_MS [m/s]; the old names no longer exist there
         if configuration.return_to_home_altitude is not None:
-            await uav.set_parameter(
+            await _set_renamed_parameter(
+                uav,
+                "RTL_ALT_M",
+                configuration.return_to_home_altitude,
                 "RTL_ALT",
                 int(configuration.return_to_home_altitude * 100),  # [m] -> [cm]
             )
         if configuration.return_to_home_speed is not None:
-            await uav.set_parameter(
+            await _set_renamed_parameter(
+                uav,
+                "RTL_SPEED_MS",
+                configuration.return_to_home_speed,
                 "RTL_SPEED",
                 int(configuration.return_to_home_speed * 100),  # [m/s] -> [cm/s]
             )
@@ -801,6 +809,21 @@ def extend_custom_modes(
     mode_map = result.setdefault(vehicle_type, {})
     mode_map.update(_new_modes)
     return result
+
+
+async def _set_renamed_parameter(
+    uav, name: str, value: float, old_name: str, old_value: float
+) -> None:
+    """Sets a parameter that ArduPilot renamed (and rescaled): the new name
+    first, and the old name with its old units if the firmware does not have
+    the new one.
+    """
+    try:
+        await uav.get_parameter(name, fetch=True)
+    except (ParameterNotFoundError, TooSlowError):
+        await uav.set_parameter(old_name, old_value)
+    else:
+        await uav.set_parameter(name, value)
 
 
 class ArduPilotWithSkybrush(ArduPilot):
