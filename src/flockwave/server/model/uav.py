@@ -18,6 +18,7 @@ from flockwave.spec.schema import get_complex_object_schema
 
 from flockwave.server.errors import NotSupportedError
 from flockwave.server.logger import log as base_log
+from flockwave.server.utils import get_current_unix_timestamp_msec
 
 from .attitude import Attitude
 from .battery import BatteryInfo
@@ -149,6 +150,20 @@ class UAVStatusInfo(TimestampMixin, metaclass=ModelMeta):
             self._json.pop("armed", None)
         else:
             self._json["armed"] = bool(value)
+
+    @property
+    def position_timestamp(self) -> int | None:
+        """When the position was last received, in milliseconds since the UNIX
+        epoch; ``None`` before the first one.
+
+        Published as the ``positionTimestamp`` key of the status, an Axiovel
+        addition to UAV-INF: ``timestamp`` also moves with a heartbeat.
+        """
+        return self._json.get("positionTimestamp")
+
+    @position_timestamp.setter
+    def position_timestamp(self, value: int) -> None:
+        self._json["positionTimestamp"] = value
 
     @property
     def position_xyz(self) -> PositionXYZ | None:
@@ -415,6 +430,7 @@ class UAVBase(UAV, Generic[TDriver]):
         """
         if position is not None:
             self._status.position.update_from(position, precision=7)
+            self._status.position_timestamp = get_current_unix_timestamp_msec()
         if position_xyz is not None:
             self_position_xyz = self._status.position_xyz
             if self_position_xyz is None:

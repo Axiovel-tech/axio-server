@@ -44,6 +44,7 @@ from flockwave.server.ext.rtls.extension import (
     RtlsExtension,
     _stats_json,
 )
+from flockwave.server.ext.rtls.survey_initiators import LEADER_PARAMS
 from flockwave.server.message_hub import MessageHub
 from flockwave.server.model.builders import FlockwaveMessageBuilder
 
@@ -101,9 +102,25 @@ async def test_an_anchor_is_listed_with_the_position_it_stores(dialect, builder,
         "ned": {"north": 4.0, "east": 3.0, "down": -2.5},
         "surveyId": 1,
         "planar": False,
+        "initiators": None,
         "active": True,
         "systemId": 203,
     }
+
+
+@pytest.mark.parametrize("macs", [(0, 0, 0), (3, 2, 0)])
+async def test_an_anchor_is_listed_with_the_further_initiators_it_stores(
+    dialect, builder, hub, macs
+):
+    def prepare(devices):
+        for name, mac in zip(LEADER_PARAMS, macs, strict=True):
+            set_fake_param(devices[202], name, mac, "uint16")
+
+    ext, _ = await surveyed_cell(dialect, prepare=prepare)
+
+    anchor = (await _anchors(ext, builder, hub))["rtls::default::anchor_1"]
+
+    assert anchor["initiators"] == [mac for mac in macs if mac]
 
 
 async def test_the_planar_flag_and_survey_id_are_the_stored_ones(dialect, builder, hub):

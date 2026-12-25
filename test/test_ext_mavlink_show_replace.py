@@ -155,7 +155,7 @@ def uav(calls, ftp, drone, monkeypatch) -> MAVLinkUAV:
     async def remove_show():
         calls.append(("remove",))
 
-    async def configure_and_reload(coordinate_system, altitude_reference, geofence):
+    async def configure_and_reload(*_args):
         calls.append(("configure+reload",))
 
     monkeypatch.setattr(uav, "get_last_message", drone.get_last_message)

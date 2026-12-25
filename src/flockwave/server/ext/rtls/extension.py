@@ -78,6 +78,7 @@ from .cell_settings import cell_view, handle_cell_request
 from .cluster_clock import ClusterClock
 from .fc_identity import FlightController, flight_controller_claims, uav_ids_for_claims
 from .survey import Survey, handle_survey_request
+from .survey_initiators import stored_initiators
 from .survey_view import (
     location_from_params,
     stored_location,
@@ -2634,6 +2635,7 @@ def _site_anchor(
         "ned": ned,
         "surveyId": None if location is None else location.survey_id,
         "planar": location is not None and location.planar,
+        "initiators": stored_initiators(params),
         "active": online,
         "systemId": system_id if online else None,
     }

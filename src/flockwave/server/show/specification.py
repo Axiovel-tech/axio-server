@@ -1,8 +1,13 @@
+from math import isfinite
 from typing import Any, TypedDict
 
 from flockwave.gps.vectors import FlatEarthToGPSCoordinateTransformation
 
 from .trajectory import TrajectorySpecification
+
+MAX_PAD_HEIGHT_OFFSET = 0.5
+"""Largest pad height offset in either direction, in meters. The drones refuse to
+take off beyond it."""
 
 __all__ = (
     "get_altitude_reference_from_show_specification",
@@ -10,6 +15,7 @@ __all__ = (
     "get_drone_count_from_show_specification",
     "get_group_index_from_show_specification",
     "get_home_position_from_show_specification",
+    "get_pad_height_offset_from_show_specification",
     "get_trajectory_from_show_specification",
     "is_coordinate_system_in_show_specification_geodetic",
     "ShowSpecification",
@@ -29,6 +35,7 @@ class ShowSpecification(TypedDict, total=False):
     landAt: list[float]
     name: str
     amslReference: float
+    padHeightOffset: float
     coordinateSystem: dict[str, Any]
     geofence: dict[str, Any]
     mission: dict[str, Any]
@@ -104,6 +111,36 @@ def get_altitude_reference_from_show_specification(
         return float(amsl)
     else:
         raise ValueError(f"Invalid altitude reference in show specification: {amsl!r}")
+
+
+def get_pad_height_offset_from_show_specification(
+    show: ShowSpecification,
+) -> float | None:
+    """Returns how much higher the take-off pads of the fleet stand than the
+    show plans them, in meters above the altitude reference, or `None` if the
+    pad heights were not measured.
+
+    Raises:
+        ValueError: if the offset is not a number or too large, or if there
+            is no altitude reference that it could be relative to
+    """
+    offset = show.get("padHeightOffset")
+    if offset is None:
+        return None
+    if (
+        isinstance(offset, bool)
+        or not isinstance(offset, (int, float))
+        or not isfinite(offset)
+    ):
+        raise ValueError(f"Invalid pad height offset in show specification: {offset!r}")
+    if abs(offset) > MAX_PAD_HEIGHT_OFFSET:
+        raise ValueError(
+            f"Pad height offset of {offset:g} m is beyond the limit of "
+            f"{MAX_PAD_HEIGHT_OFFSET:g} m"
+        )
+    if get_altitude_reference_from_show_specification(show) is None:
+        raise ValueError("Pad height offset needs an altitude reference")
+    return float(offset)
 
 
 def get_group_index_from_show_specification(show: ShowSpecification) -> int:

@@ -144,6 +144,33 @@ enables it.
   current one and `fit` may; a request with another is refused with the
   reason `stale` and writes nothing, so a client cannot commit a fit another
   client replaced while it was looking at the old one.
+- **A commit can set the further initiators.** `commit` takes an optional
+  `initiators`: up to three system IDs of the group, in the order they lead
+  rounds 1 to 3 (`UWB_INIT2_MAC` to `UWB_INIT4_MAC`). Absent or null leaves
+  what each anchor stores; an empty list leaves the time reference as the only
+  initiator. The time reference itself is not changed and must be in the
+  group. Every anchor of the group gets the same list, before its references
+  and its position; tags need no write, because they learn the initiators on
+  air. Each write applies at once and restarts that anchor's ranging, without
+  a reboot. No new ranging is needed either: every anchor led a step of the
+  survey, so the references to any choice of initiators are measured already.
+  After `committed`, other initiators need a new survey, as any change does.
+  - The commit is refused before anything is written when an anchor does not
+    answer, has reference parameters that cannot be read, has too few
+    initiators, has an initiator in no responder row (or in two) of its table,
+    or has a block too short for the rounds. The commit never changes
+    `UWB_BLOCK_MS`: it must match on every tag and anchor and sets the rate.
+    Raise it before adding initiators. After removing some, lower it, or the
+    tags listen to empty rounds.
+  - `survey.commit` then carries `initiators` as written and `leftOut`, the
+    anchors of the time reference's table that are not in the group:
+    `{mac, device}`, `device` null when not known. They keep their old list
+    and can disturb the rounds when they range again: survey them too.
+  - After `incomplete`, the same list or none sends the same commit again; a
+    different list makes a new commit with the next survey ID.
+  - Each entry of `anchors` in `X-RTLS-INF` has the further initiators that
+    anchor stores in `initiators`: UWB MACs in round order, null while not
+    known.
 - **A height group is "about the same height".** With one height group in
   the frame its anchors share one height exactly: ranges within one plane
   cannot tell heights apart, and the survey is `planar`. With two or more,
@@ -193,8 +220,9 @@ enables it.
   commit; `survey_group.py` who takes part and in which order,
   `survey_request.py` the request's frame, placement and skipped pairs,
   `survey_notify.py` the pushes of its state,
-  `survey_commit.py` the survey ID, the `UWB_LOC` values and references,
-  and their write.
+  `survey_initiators.py` the further initiators: what refuses them and the
+  order of their writes, `survey_commit.py` the survey ID, the `UWB_LOC`
+  values and references, and the write of it all.
 - `survey_step.py`: one survey step on the anchors, over the extension's
   own socket: the command and the report are the SDK's (`rtlslink.survey`),
   the write-and-wait is done here because the SDK's needs its own client.

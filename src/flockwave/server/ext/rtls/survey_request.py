@@ -15,6 +15,7 @@ __all__ = (
     "SkipPairs",
     "frame_json",
     "parse_frame",
+    "parse_initiators",
     "parse_placement",
     "parse_skip_pairs",
     "parse_start",
@@ -24,6 +25,9 @@ __all__ = (
 DEFAULT_ROUNDS = 100
 #: what a step command carries
 ROUNDS = range(20, 1001)
+
+#: the time reference leads round 0; a cell has at most three more rounds
+MAX_FURTHER_INITIATORS = 3
 
 #: rough ``(x, y)`` or ``(x, y, z)`` per anchor, metres in the declared frame
 Placement = dict[int, tuple[float, ...]]
@@ -158,3 +162,19 @@ def parse_skip_pairs(raw: Any) -> SkipPairs:
     if not isinstance(raw, list) or not all(_is_pair(pair) for pair in raw):
         raise ValueError("Invalid skipPairs: expected a list of pairs of system IDs")
     return tuple(sorted({(min(pair), max(pair)) for pair in raw}))
+
+
+def parse_initiators(raw: Any) -> Optional[tuple[int, ...]]:
+    """The further initiators a commit names, in round order; None for None.
+
+    Raises:
+        ValueError: for a malformed list.
+    """
+    if raw is None:
+        return None
+    ids = _ids(raw, "initiators")
+    if len(ids) > MAX_FURTHER_INITIATORS:
+        raise ValueError(f"Invalid initiators: at most {MAX_FURTHER_INITIATORS}")
+    if len(set(ids)) != len(ids):
+        raise ValueError("Invalid initiators: an anchor is listed twice")
+    return tuple(ids)
