@@ -16,13 +16,20 @@ def setcfg(extension: DroneShowExtension, start: dict):
     return extension.handle_SHOW_SETCFG(message, None, hub)
 
 
-def show_starting_at(start_time: float, duration: float = 60) -> DroneShowExtension:
+def show_starting_at(
+    start_time: float, duration: float = 60, *, authorized: bool = True
+) -> DroneShowExtension:
     extension = DroneShowExtension()
     extension._clock = ShowClock()
     extension._clock_sync.point_of_no_return_seconds = -10
     extension._config.update_from_json(
         {
-            "start": {"time": start_time, "clock": None, "method": "auto"},
+            "start": {
+                "time": start_time,
+                "clock": None,
+                "method": "auto",
+                "authorized": authorized,
+            },
             "duration": duration,
         }
     )
@@ -38,7 +45,8 @@ def test_start_moves_are_refused_from_the_point_of_no_return_to_the_end():
     outcome, reason = setcfg(extension, {"time": start_time + 30, "clock": None})
     assert not outcome
     assert reason == (
-        "The start is locked from T-10 s; only abort (clear the start) is possible"
+        "The start is locked from T-10 s; only abort (clear the start or revoke "
+        "the authorization) is possible"
     )
     assert extension._config.start_time_on_clock == start_time
 
@@ -57,6 +65,25 @@ def test_start_moves_are_refused_from_the_point_of_no_return_to_the_end():
     # The abort
     assert setcfg(extension, {"time": None}) == (True, None)
     assert extension._config.start_time_on_clock is None
+
+
+def test_the_start_of_a_show_that_is_not_authorized_is_never_locked():
+    start_time = time() + 5
+    extension = show_starting_at(start_time, authorized=False)
+    assert not extension._is_start_locked()
+    assert setcfg(extension, {"time": start_time + 30}) == (True, None)
+    assert extension._config.start_time_on_clock == start_time + 30
+
+
+def test_an_update_that_revokes_the_authorization_may_move_a_locked_start():
+    start_time = time() + 5
+    extension = show_starting_at(start_time)
+    assert extension._is_start_locked()
+    assert setcfg(extension, {"time": start_time + 30, "authorized": False}) == (
+        True,
+        None,
+    )
+    assert extension._config.start_time_on_clock == start_time + 30
 
 
 def test_start_moves_are_accepted_before_the_point_of_no_return_and_after_the_end():
@@ -96,7 +123,10 @@ def test_a_show_drone_that_is_not_ready_only_warns_the_operator_once():
     assert config.authorized_to_start
     assert config.authorization_scope.value == "live"
     assert messages == [
-        ("Not every drone of the show is ready: 3: it is not connected", Severity.WARNING)
+        (
+            "Not every drone of the show is ready: 3: it is not connected",
+            Severity.WARNING,
+        )
     ]
 
     extension._warn_start_not_ready("4: the server does not know it")

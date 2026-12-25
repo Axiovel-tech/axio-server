@@ -193,7 +193,8 @@ class DroneShowExtension(Extension):
             "Default show start method: %s", self._config.start_method.describe()
         )
         self.log.info(
-            "Show clock stops following the timecode from T = %d seconds to the end of the show",
+            "Show clock of an authorized show stops following the timecode from "
+            "T = %d seconds to the end of the show",
             point_of_no_return_seconds,
         )
 
@@ -311,9 +312,14 @@ class DroneShowExtension(Extension):
 
     def _ensure_start_not_moved(self, updated: DroneShowConfiguration | None) -> None:
         """Raises an error if the updated configuration moves a locked
-        start. Clearing a locked start (aborting the show) is allowed.
+        start. Aborting the show is allowed: clearing the start, or revoking
+        the authorization whatever else the update changes.
         """
-        if updated is None or not self._is_start_locked():
+        if (
+            updated is None
+            or not updated.authorized_to_start
+            or not self._is_start_locked()
+        ):
             return
         if updated.start_time_on_clock is not None and (
             updated.clock != self._config.clock
@@ -323,7 +329,7 @@ class DroneShowExtension(Extension):
             point_of_no_return = self._clock_sync.point_of_no_return_seconds
             raise RuntimeError(
                 f"The start is locked from T{point_of_no_return:.0f} s; only "
-                "abort (clear the start) is possible"
+                "abort (clear the start or revoke the authorization) is possible"
             )
 
     def _ensure_anchors_allow_start(
@@ -373,13 +379,19 @@ class DroneShowExtension(Extension):
             return None
 
     def _is_start_locked(self) -> bool:
-        """Returns whether the show start is final: from the point of no
-        return to the end of the show. The drones commit to their start ten
-        seconds before it; only an abort (clearing the start) remains.
+        """Returns whether the show start is final: the show is authorized to
+        start and it is between the point of no return and the end of the show.
+        The drones commit to their start ten seconds before it; only an abort
+        (clearing the start or revoking the authorization) remains.
         """
         clock = self._clock
         point_of_no_return = self._clock_sync.point_of_no_return_seconds
-        if clock is None or not clock.running or point_of_no_return is None:
+        if (
+            not self._config.authorized_to_start
+            or clock is None
+            or not clock.running
+            or point_of_no_return is None
+        ):
             return False
         seconds = clock.seconds
         duration = self._config.duration
@@ -411,6 +423,7 @@ class DroneShowExtension(Extension):
         """
         assert self.app is not None
 
+        self._clock_sync.armed = self._config.authorized_to_start
         self._sync_show_clocks_to(
             self._config.clock, self._config.start_time_on_clock, self._config.duration
         )
@@ -623,12 +636,12 @@ schema = {
             "title": "Point of no return for clock synchronization (seconds)",
             "description": (
                 "The number of seconds elapsed on the show clock that acts as "
-                'a "point of no return" threshold. The show clock will not '
-                "be synchronized to an external timecode any more if it is "
-                "running and it is beyond this time (in seconds). Stopping the "
-                "external timecode will still stop the clock even if it is "
-                "beyond the point of no return. Typically you want to set this "
-                "to a negative value."
+                'a "point of no return" threshold. While the show is authorized '
+                "to start, its clock ignores the external timecode from this "
+                "time (in seconds) to the end of the show, and the start time "
+                "cannot be moved. Clearing the start time or revoking the "
+                "authorization aborts the show. Values later than -12 are "
+                "replaced with -12."
             ),
             "default": -12,
         },
