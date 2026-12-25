@@ -541,7 +541,6 @@ class MAVLinkNetwork:
             Exception: what the broadcast raised; no reply is collected then
         """
         reply_type, matcher = reply
-        replies: dict[MAVLinkUAV, MAVLinkMessage] = {}
         with ExitStack() as stack:
             futures = {
                 uav: stack.enter_context(
@@ -551,9 +550,11 @@ class MAVLinkNetwork:
             }
             await self.broadcast_packet(spec, channel)
             with move_on_after(timeout):
-                for uav, future in futures.items():
-                    replies[uav] = await future.wait()
-        return replies
+                for future in futures.values():
+                    await future.wait()
+        return {
+            uav: future.result() for uav, future in futures.items() if future.done()
+        }
 
     def enqueue_rc_override_packet(self, spec: MAVLinkMessageSpecification) -> None:
         """Enqueues a message containing a MAVLink RC override packet to the network,
