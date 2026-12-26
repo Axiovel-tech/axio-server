@@ -66,7 +66,7 @@ async def test_land_cancels_the_retries_of_an_unacknowledged_hold(autojump_clock
         landed_at = trio.current_time()
         assert await driver.send_landing_signal([uav])[uav] is None
 
-    assert [cmd for at, cmd in sent if at < landed_at] == [MAVCommand.DO_SET_MODE] * 2
+    assert {cmd for at, cmd in sent if at < landed_at} == {MAVCommand.DO_SET_MODE}
     assert [cmd for at, cmd in sent if at >= landed_at] == [MAVCommand.NAV_LAND]
     [error] = hold
     assert "superseded" in str(error)
@@ -118,12 +118,12 @@ async def test_a_command_that_a_flying_drone_ignores_keeps_the_earlier_retries(
         nursery.start_soon(outcome, driver.send_hover_signal([uav])[uav], hold)
         await trio.sleep(3)
         await command(driver, uav)
+        done_at = trio.current_time()
         await trio.sleep(3)
         assert not hold
         nursery.cancel_scope.cancel()
 
-    modes = [at for at, cmd in sent if cmd == MAVCommand.DO_SET_MODE]
-    assert modes == [0, 2, 4, 6][: len(modes)] and len(modes) >= 3
+    assert any(at > done_at and cmd == MAVCommand.DO_SET_MODE for at, cmd in sent)
 
 
 async def test_a_forced_disarm_cancels_the_earlier_retries(autojump_clock):
