@@ -14,6 +14,7 @@ from struct import pack
 from time import monotonic, time
 from typing import Any, Sequence
 
+import trio
 from colour import Color
 from flockwave.concurrency import FutureCancelled, delayed
 from flockwave.gps.time import datetime_to_gps_time_of_week, gps_time_of_week_to_utc
@@ -1459,9 +1460,9 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
     _battery: BatteryInfo
     """Battery status of the drone"""
 
-    _configuring_data_streams: bool = False
-    """Stores whether we are currently configuring the data stream rates for
-    the drone. Used to avoid multiple parallel configuration attempts.
+    _data_stream_configuration: trio.CancelScope | None = None
+    """Cancel scope of the running attempt to configure the data stream rates
+    for the drone, if any. Used to avoid multiple parallel attempts.
     """
 
     _first_connection: bool = True
@@ -1475,6 +1476,11 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
     _last_autopilot_capabilities_requested_at: float | None = None
     """Stores the time when we attempted to retrieve the autopilot capabilities
     for the last time. Used to avoid frequent requests.
+    """
+
+    _requesting_autopilot_capabilities: bool = False
+    """Stores whether a request for the autopilot capabilities is waiting for
+    its confirmation. Used to avoid multiple parallel requests.
     """
 
     _last_data_stream_configuration_attempted_at: float | None = None
@@ -2350,8 +2356,10 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
 
         # Do we already have basic information about the autopilot capabilities?
         # If we don't, ask for them.
-        if not self.driver.autopilot_factory and not self.get_last_message(
-            MAVMessageType.AUTOPILOT_VERSION
+        if (
+            not self.driver.autopilot_factory
+            and not self._requesting_autopilot_capabilities
+            and not self.get_last_message(MAVMessageType.AUTOPILOT_VERSION)
         ):
             now = monotonic()
             if (
@@ -2575,8 +2583,8 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
 
     def notify_disconnection(self) -> None:
         """Notifies the UAV state object that we have detected that it has been
-        disconnected from the network. In other words, the heartbeats from the
-        drone have ceased arriving.
+        disconnected from the network. In other words, the heartbeats and the
+        status messages from the drone have ceased arriving.
         """
         self._set_connection_state(ConnectionState.DISCONNECTED, None)
 
@@ -3370,13 +3378,17 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
 
         Parameters:
             force: when `False` and a configuration request has been scheduled
-                recently, the call will be ignored. When `True`, repeated attempts
-                to configure the data streams will all be processed.
+                recently or is still running, the call will be ignored. When
+                `True`, the configuration starts again from the beginning, as
+                the drone may have lost what a running attempt has configured.
         """
-        if not force and self._last_data_stream_configuration_attempted_at:
-            now = monotonic()
-            if now - self._last_data_stream_configuration_attempted_at < 5:
+        if not force:
+            if self._data_stream_configuration:
                 return
+            if self._last_data_stream_configuration_attempted_at:
+                now = monotonic()
+                if now - self._last_data_stream_configuration_attempted_at < 5:
+                    return
 
         self.driver.run_in_background(self._configure_data_streams)
         self._last_data_stream_configuration_attempted_at = monotonic()
@@ -3384,11 +3396,15 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
     async def _configure_data_streams(self) -> None:
         """Configures the data streams that we want to receive from the UAV."""
         success = False
+        replaced = False
+
+        if self._data_stream_configuration:
+            self._data_stream_configuration.cancel()
 
         # We give ourselves 60 seconds to configure everything. Most of the
         # internal functions time out on their own anyway
-        with move_on_after(60):
-            self._configuring_data_streams = True
+        with move_on_after(60) as scope:
+            self._data_stream_configuration = scope
             try:
                 await self._configure_data_streams_with_fine_grained_commands()
                 success = True
@@ -3402,12 +3418,14 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
                 # This is okay, server is shutting down
                 return
             finally:
-                self._configuring_data_streams = False
+                replaced = self._data_stream_configuration is not scope
+                if not replaced:
+                    self._data_stream_configuration = None
 
         # In case of a failure, we only print a warning here. Soon the GCS will
         # realize again that it is not receiving status updates from the drone
         # and will attempt to configure again.
-        if not success:
+        if not success and not replaced:
             self.driver.log.warning(
                 "Failed to configure data stream rates, trying again later",
                 extra={"id": log_id_for_uav(self)},
@@ -3563,7 +3581,11 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         """Sends a request to the autopilot to send its capabilities via MAVLink
         in a separate packet, and then ignore whether the request succeeded or not.
         """
-        await self._request_autopilot_capabilities()
+        self._requesting_autopilot_capabilities = True
+        try:
+            await self._request_autopilot_capabilities()
+        finally:
+            self._requesting_autopilot_capabilities = False
 
     def _get_previous_copy_of_message(
         self, message: MAVLinkMessage
