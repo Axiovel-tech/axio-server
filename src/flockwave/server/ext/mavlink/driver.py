@@ -147,6 +147,26 @@ AUTOPILOT_IDENTIFICATION_TIMEOUT = 3.0
 """Seconds a parameter access waits for the first heartbeat (sent at 1 Hz)
 that names the autopilot of a UAV the server has just seen."""
 
+FIRST_RETRY_TIMEOUT = 0.5
+"""Seconds to wait for the first acknowledgment of a command that may be sent
+again soon; the wait doubles with every retry up to the default timeout."""
+
+
+def may_be_sent_again_soon(command_id: int, param1: float) -> bool:
+    """Returns whether a command may be sent again before the usual timeout when
+    its acknowledgment is late: the flight controller acknowledges it at once
+    and receiving it twice has the same effect as receiving it once.
+
+    Arming is not in this group: a late second copy could arm a drone that has
+    already reported that arming failed.
+    """
+    return command_id in (
+        MAVCommand.DO_SET_MODE,
+        MAVCommand.NAV_LAND,
+        MAVCommand.NAV_RETURN_TO_LAUNCH,
+    ) or (command_id == MAVCommand.COMPONENT_ARM_DISARM and param1 == 0)
+
+
 SCALED_IMU_TYPES = (
     MAVMessageType.SCALED_IMU,
     MAVMessageType.SCALED_IMU2,
@@ -683,8 +703,10 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             param6: the sixth parameter of the command
             param7: the seventh parameter of the command
             timeout: command timeout in seconds; `None` means to use the default
-                timeout for the driver. Retries will be attempted if no response
-                arrives to the command within the given time interval
+                timeout for the driver, or shorter ones for the first attempts of
+                the commands that `may_be_sent_again_soon()`. Retries will be
+                attempted if no response arrives to the command within the given
+                time interval
             retries: maximum number of retries for the command (not counting the
                 initial attempt); `None` means to use the default retry count
                 for the driver.
@@ -728,6 +750,13 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
 
         if timeout is None or timeout <= 0:
             timeout = self._default_timeout
+            next_timeout = (
+                FIRST_RETRY_TIMEOUT
+                if may_be_sent_again_soon(command_id, param1)
+                else timeout
+            )
+        else:
+            next_timeout = timeout
         if retries is None or retries < 0:
             retries = self._default_retries
 
@@ -736,7 +765,7 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
 
         while retries >= 0:
             try:
-                with fail_after(timeout):
+                with fail_after(next_timeout):
                     message = spec.command_long(
                         command=command_id,
                         param1=param1,
@@ -760,6 +789,7 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             except TooSlowError:
                 retries -= 1
                 confirmation = 1
+                next_timeout = min(2 * next_timeout, timeout)
 
         if result is None:
             raise TooSlowError(f"No response received for command {command_id} in time")
