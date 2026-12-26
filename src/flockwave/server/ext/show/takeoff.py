@@ -196,8 +196,8 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
 
     - maintains a current show configuration and takeoff time
     - broadcasts messages containing the current takeoff time and authorization
-      scope periodically (typically at 1 Hz, more often shortly before the
-      takeoff) and when they change before the takeoff
+      scope periodically (typically at 1 Hz, more often around the takeoff)
+      and when they change
     - watches UAVs and sends individual configuration messages to them if they
       did not respond to broadcast requests in time
 
@@ -265,8 +265,9 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
     """
 
     fast_broadcast_lead: float = 15
-    """Number of seconds before the takeoff when the broadcasts become more
-    frequent; they slow down again at the takeoff.
+    """The broadcasts are more frequent from this many seconds before the
+    takeoff until as many after it. After the takeoff there is only something
+    to broadcast if the start is not authorized.
     """
 
     unicast_cooldown_period: float = 3
@@ -389,9 +390,8 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
         """Notifies the manager that the scheduled takeoff configuration has
         changed.
         """
-        if self._config is None or self._is_in_the_future(self._start_time):
-            self._broadcast_soon()
         self._config = config
+        self._broadcast_soon()
         self._trigger_uav_updates_soon()
 
     def notify_start_time_changed(self, start_time: float | None) -> None:
@@ -400,16 +400,9 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
         start time manually, but it may also be related to the adjustment of
         some other clock that the show clock is synchronized to.
         """
-        if self._is_in_the_future(self._start_time) or self._is_in_the_future(
-            start_time
-        ):
-            self._broadcast_soon()
         self._start_time = start_time
+        self._broadcast_soon()
         self._trigger_uav_updates_soon()
-
-    @staticmethod
-    def _is_in_the_future(start_time: float | None) -> bool:
-        return start_time is not None and start_time > time()
 
     def _broadcast_soon(self) -> None:
         self._changed.set()
@@ -423,10 +416,7 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
         """
         await sleep(self.fast_broadcast_period)
         start_time = self._start_time
-        if (
-            start_time is None
-            or not 0 < start_time - time() <= self.fast_broadcast_lead
-        ):
+        if start_time is None or abs(start_time - time()) > self.fast_broadcast_lead:
             with move_on_after(self.broadcast_period - self.fast_broadcast_period):
                 await changed.wait()
 
@@ -472,6 +462,20 @@ class ScheduledTakeoffManager(ABC, Generic[TUAV]):
                     takeoff_config = TakeoffConfiguration.from_show_config(
                         config, self._start_time
                     )
+
+                    # Drones take off some time after the start of the show, so
+                    # one that is still on the ground must learn that the
+                    # authorization was withdrawn; it stops its motors then.
+                    # Drones in the air do not react to it.
+                    if (
+                        takeoff_config.takeoff_time is not None
+                        and not takeoff_config.is_takeoff_in_the_future
+                        and not takeoff_config.authorized
+                    ):
+                        takeoff_config = TakeoffConfiguration(
+                            authorization_scope=takeoff_config.authorization_scope,
+                            should_update_takeoff_time=False,
+                        )
 
                     # Broadcast a packet that contains the desired takeoff time
                     # and the auth scope. If it fails, well, it does not matter
