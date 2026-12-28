@@ -115,12 +115,16 @@ enables it.
   in the anchors' RAM: an anchor returns to its stored session by itself
   when the server goes away), fits the positions to the ranges, and on the
   operator's commit writes each anchor its `UWB_LOC`: position, survey ID
-  and its own measured range to the stored initiator. The anchors are the
+  and its own measured range to the stored initiator. Before it, an anchor
+  whose firmware has them gets `UWB_REF2_MM` to `UWB_REF4_MM`, its measured
+  ranges to the leaders its `UWB_INIT2_MAC` to `UWB_INIT4_MAC` name (0 without
+  a leader or a usable range); one that misses one of these is not given its
+  position. The anchors are the
   only store: the survey ID continues from what they hold (a commit is
   refused while an online anchor's stored value cannot be read), a missed
   write is not rolled back, and the commit does not lock (Control locks
   after it). The same commit again brings in an anchor that missed it,
-  unless an anchor of the group moved or restarted since the measurement, or
+  unless an anchor of the group was lost or restarted since the measurement, or
   something else was written to the group. A start and a commit are refused
   while a drone reports itself armed; an unknown arming state does not
   refuse, and a drone armed during a run does not stop it. While a survey
@@ -180,14 +184,17 @@ enables it.
   the `cellSettings` summary, its lock warning and Verify rule.
 - `cluster_clock.py`: the wall-clock estimate of the cluster clock.
 - `survey_view.py`: the survey the cell is on: the `survey` member of
-  `X-RTLS-INF`, the lock warnings `not-surveyed` and `range-deviation`, the
-  Verify rules `survey` and `anchors`.
+  `X-RTLS-INF`, the lock warnings `not-surveyed`, `range-deviation` and
+  `range-deviation-danger`, and the Verify rules `survey` and `anchors`.
+  Each anchor is graded on its worst link to an initiator (`rdev`), and the
+  warning names that initiator (`rdevmac`). A missing reading is unknown.
 - `tag_table.py`: a tag's anchor table assembled from `antbl`.
 - `survey.py`: `X-RTLS-SURVEY`, the survey run as a state machine and its
   commit; `survey_group.py` who takes part and in which order,
-  `survey_request.py` the request's frame and placement,
+  `survey_request.py` the request's frame, placement and skipped pairs,
   `survey_notify.py` the pushes of its state,
-  `survey_commit.py` the survey ID and the `UWB_LOC` values and write.
+  `survey_commit.py` the survey ID, the `UWB_LOC` values and references,
+  and their write.
 - `survey_step.py`: one survey step on the anchors, over the extension's
   own socket: the command and the report are the SDK's (`rtlslink.survey`),
   the write-and-wait is done here because the SDK's needs its own client.

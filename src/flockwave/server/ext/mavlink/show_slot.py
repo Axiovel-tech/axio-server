@@ -20,9 +20,15 @@ back as a generic failure with errno 0 or 34.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
+from trio import current_time
+
 from flockwave.server.errors import FlockwaveError
+from flockwave.server.model.commands import Progress, ProgressEvents
+from flockwave.server.show.utils import crc32_mavftp as crc32
 
 from .ftp import FTPPath, OperationNotAcknowledgedError
 
@@ -52,6 +58,10 @@ SHOW_SLOT_VERSION_PARAMETER = "SHOW_SLOT_VER"
 SHOW_SLOT_VERSION = 1
 """The show slot version this server writes."""
 
+PROGRESS_INTERVAL = 1
+"""Minimum time between two progress updates of an upload, in seconds. Every
+update is a message to the clients, and a whole fleet uploads at once."""
+
 
 class ShowUploadRefusedError(FlockwaveError):
     """A show upload refused for a reason that retrying cannot fix.
@@ -78,7 +88,11 @@ class ShowFileTransfer(Protocol):
         self, path: FTPPath, parents: bool = False, exist_ok: bool = False
     ) -> None: ...
 
-    async def put(self, data: bytes, remote_path: FTPPath) -> None: ...
+    async def crc32(self, path: FTPPath) -> int: ...
+
+    def put_gen(
+        self, data: bytes, remote_path: FTPPath
+    ) -> AbstractAsyncContextManager[AsyncIterator[Progress]]: ...
 
     async def rm(self, path: FTPPath) -> None: ...
 
@@ -111,10 +125,10 @@ def check_show_slot_version(version: float | None) -> None:
         )
 
 
-async def write_show_slot(ftp: ShowFileTransfer, data: bytes) -> None:
+async def write_show_slot(ftp: ShowFileTransfer, data: bytes) -> ProgressEvents[None]:
     """Writes a show file (`.skyb` or `.gdmb`) to the drone's show slot.
 
-    `MAVFTP.put()` creates the slot, which truncates the previous show, and
+    `MAVFTP.put_gen()` creates the slot, which truncates the previous show, and
     compares the vehicle's whole-file CRC with the CRC of the bytes sent. Both
     formats carry their CRC in the header, so a match proves that the stored
     file is intact *and* is this show, not a leftover.
@@ -122,7 +136,19 @@ async def write_show_slot(ftp: ShowFileTransfer, data: bytes) -> None:
     The caller must have checked that the drone is disarmed and supports the
     slot. An interrupted write leaves a partial slot, which the firmware
     rejects by its CRC: the drone then has no show, never a wrong one.
+
+    A slot that already holds these bytes is left alone, so that repeating an
+    upload that failed after this step does not send the file again.
+
+    Yields:
+        progress updates, at most one per `PROGRESS_INTERVAL`
     """
+    try:
+        if await ftp.crc32(SHOW_SLOT_PATH) == crc32(data):
+            return
+    except OperationNotAcknowledgedError:
+        pass
+
     try:
         await ftp.rm(LEGACY_SHOW_PATH)
     except OperationNotAcknowledgedError:
@@ -134,4 +160,9 @@ async def write_show_slot(ftp: ShowFileTransfer, data: bytes) -> None:
     except OperationNotAcknowledgedError:
         pass
 
-    await ftp.put(data, SHOW_SLOT_PATH)
+    next_update_at = current_time()
+    async with ftp.put_gen(data, SHOW_SLOT_PATH) as events:
+        async for progress in events:
+            if current_time() >= next_update_at:
+                next_update_at = current_time() + PROGRESS_INTERVAL
+                yield progress

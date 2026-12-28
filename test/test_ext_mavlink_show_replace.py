@@ -7,6 +7,7 @@ fails.
 
 import json
 import logging
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +29,8 @@ from flockwave.server.ext.mavlink.show_slot import (
     SHOW_SLOT_PATH,
     ShowUploadRefusedError,
 )
+from flockwave.server.model.commands import Progress
+from flockwave.server.show.utils import crc32_mavftp
 
 VECTORS = Path(__file__).parent / "fixtures" / "gdm-vectors"
 FLAT = (VECTORS / "flat-single" / "d01.gdmb").read_bytes()
@@ -69,8 +72,19 @@ class RecordingFTP:
         if self.nak:
             raise self.nak
 
-    async def put(self, data, remote_path, *, parents=False, skip_crc_check=False):
+    async def crc32(self, path):
+        self.calls.append(("crc32", path))
+        if path not in self.files:
+            raise OperationNotAcknowledgedError(MAVFTPErrorCode.FILE_NOT_FOUND)
+        return crc32_mavftp(self.files[path])
+
+    @asynccontextmanager
+    async def put_gen(self, data, remote_path):
         self.calls.append(("put", remote_path))
+        yield self._write(data, remote_path)
+
+    async def _write(self, data, remote_path):
+        yield Progress(percentage=0)
         self.files[remote_path] = bytes(data)
 
     async def rm(self, path):
@@ -83,6 +97,7 @@ class RecordingFTP:
 
 
 SLOT_WRITE = [
+    ("crc32", SHOW_SLOT_PATH),
     ("rm", LEGACY_SHOW_PATH),
     ("mkdir", "/axio"),
     ("put", SHOW_SLOT_PATH),
@@ -170,7 +185,8 @@ def uav(calls, ftp, drone, monkeypatch) -> MAVLinkUAV:
 
 async def upload(uav: MAVLinkUAV, kind: str) -> None:
     if kind == "gdm":
-        await uav.upload_gdm_show(FLAT, json.loads(json.dumps(CONFIG)))
+        async for _ in uav.upload_gdm_show(FLAT, json.loads(json.dumps(CONFIG))):
+            pass
     else:
         await uav.upload_show(json.loads(json.dumps(SKYC_SHOW)))
 
@@ -298,10 +314,11 @@ async def test_upload_survives_naks_whose_errno_was_overwritten(uav, ftp, errno)
 async def test_a_failing_slot_write_still_fails_the_upload(uav, ftp, monkeypatch):
     ftp.nak = OperationNotAcknowledgedError(MAVFTPErrorCode.FAIL_ERRNO, 5)
 
-    async def put(data, remote_path, *, parents=False, skip_crc_check=False):
+    async def write(data, remote_path):
+        yield Progress(percentage=0)
         raise OperationNotAcknowledgedError(MAVFTPErrorCode.FILE_NOT_FOUND)
 
-    monkeypatch.setattr(ftp, "put", put)
+    monkeypatch.setattr(ftp, "_write", write)
 
     with raises(OperationNotAcknowledgedError):
         await upload(uav, "gdm")
@@ -334,7 +351,8 @@ async def test_invalid_config_fails_before_touching_the_drone(uav, calls):
     config = {**CONFIG, "coordinateSystem": None}
 
     with raises(RuntimeError, match="coordinate system"):
-        await uav.upload_gdm_show(FLAT, config)
+        async for _ in uav.upload_gdm_show(FLAT, config):
+            pass
 
     assert calls == []
 
