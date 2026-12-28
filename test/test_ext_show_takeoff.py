@@ -1,11 +1,12 @@
 from collections import Counter
 from collections.abc import Iterable, Iterator
+from itertools import pairwise
 from logging import getLogger
 from random import random
 from time import time
 
-from pytest import fixture
-from trio import CapacityLimiter, TooSlowError, sleep
+from pytest import approx, fixture
+from trio import CapacityLimiter, TooSlowError, current_time, sleep
 
 from flockwave.server.ext.show.config import AuthorizationScope, DroneShowConfiguration
 from flockwave.server.ext.show.takeoff import (
@@ -414,7 +415,7 @@ async def test_scheduled_takeoff_manager_handles_unicast_errors_gracefully(
 
     # Change start time
     manager.notify_start_time_changed(start_time)
-    await sleep(0.5)
+    await sleep(0.15)
 
     # We should have attempted an update on all five UAVs; however, two of them
     # should have failed
@@ -466,7 +467,7 @@ async def test_scheduled_takeoff_manager_handles_unicast_timeouts_gracefully(
 
     # Change start time
     manager.notify_start_time_changed(start_time)
-    await sleep(0.5)
+    await sleep(0.15)
 
     # We should have attempted an update on all five UAVs; however, two of them
     # should have timed out
@@ -542,32 +543,120 @@ async def test_simple_scheduled_takeoff_manager(
     await nursery.start(manager.run)
     manager.notify_config_changed(config)
 
-    # No calls should have been made by now because we only do broadcasts once per second
+    # No calls should have been made by now because the manager did not run yet
     assert counter == 0
     assert last_config is None
 
-    # Manager is supposed to call the function once per second, so after 2.5 seconds we
-    # should have 2 calls in total
+    # Manager is supposed to call the function at once and then once per second, so
+    # after 2.5 seconds we should have 3 calls in total
     await sleep(2.5)
-    assert counter == 2
+    assert counter == 3
     assert last_config is not None
 
-    # Wait a bit more; total wait time will be 4.1 seconds so 4 calls
+    # Wait a bit more; total wait time will be 4.1 seconds so 5 calls
     await sleep(1.6)
-    assert counter == 4
+    assert counter == 5
     assert last_config is not None
 
     # Check whether `use()` can be used to override temporarily
     with manager.use(dont_increment_counter):
         await sleep(2.5)
-        assert counter == 4
+        assert counter == 5
         assert last_config is not None
 
     # Check whether the previous function is restored after the `use()` block
     last_config = None
     await sleep(1.6)
-    assert counter == 6
+    assert counter == 7
     assert last_config is not None
+
+
+@fixture
+def broadcasts(
+    manager: MockScheduledTakeoffManager, monkeypatch
+) -> list[tuple[float, TakeoffConfiguration]]:
+    """Lets the wall clock follow the clock of Trio, starting from zero, and
+    returns the list where the broadcasts are collected with their times.
+    """
+    result: list[tuple[float, TakeoffConfiguration]] = []
+
+    async def broadcast(config: TakeoffConfiguration) -> None:
+        result.append((current_time(), config))
+
+    monkeypatch.setattr("flockwave.server.ext.show.takeoff.time", current_time)
+    manager.disable_unicast()
+    manager.broadcast_takeoff_configuration = broadcast  # type: ignore[method-assign]
+    return result
+
+
+def revoked(config: DroneShowConfiguration) -> DroneShowConfiguration:
+    result = config.clone()
+    result.update_from_json({"start": {"authorized": False}})
+    return result
+
+
+async def test_scheduled_takeoff_manager_broadcasts_a_revocation_at_once(
+    manager: MockScheduledTakeoffManager,
+    broadcasts,
+    config: DroneShowConfiguration,
+    nursery,
+    autojump_clock,
+):
+    manager.notify_start_time_changed(100)
+    await nursery.start(manager.run)
+    await sleep(3.5)
+    manager.notify_config_changed(revoked(config))
+    await sleep(0.01)
+
+    at, sent = broadcasts[-1]
+    assert at == approx(3.5)
+    assert not sent.authorized
+
+
+async def test_scheduled_takeoff_manager_broadcasts_more_often_until_the_start(
+    manager: MockScheduledTakeoffManager,
+    broadcasts,
+    config: DroneShowConfiguration,
+    nursery,
+    autojump_clock,
+):
+    manager.notify_start_time_changed(30)
+    await nursery.start(manager.run)
+    await sleep(40.5)
+
+    times = [at for at, _ in broadcasts]
+    assert sum(at < 15 for at in times) == 15
+    assert sum(15 <= at < 30 for at in times) == approx(75, abs=1)
+    assert not any(at >= 30 for at in times)
+
+    # Drones are flying: a revocation is not sent, and a cleared start is sent
+    # with the next periodic broadcast only
+    manager.notify_config_changed(revoked(config))
+    await sleep(3)
+    assert len(broadcasts) == len(times)
+
+    manager.notify_start_time_changed(None)
+    await sleep(0.01)
+    assert len(broadcasts) == len(times)
+    await sleep(3)
+    assert len(broadcasts) == len(times) + 3
+
+
+async def test_scheduled_takeoff_manager_limits_the_broadcasts_of_a_moving_start(
+    manager: MockScheduledTakeoffManager,
+    broadcasts,
+    nursery,
+    autojump_clock,
+):
+    await nursery.start(manager.run)
+    for frame in range(100):
+        manager.notify_start_time_changed(100 + frame)
+        await sleep(0.04)
+    await sleep(0.2)
+
+    times = [at for at, _ in broadcasts]
+    assert all(b - a > 0.199 for a, b in pairwise(times))
+    assert broadcasts[-1][1].takeoff_time == 199
 
 
 def test_takeoff_configuration_keeps_the_sub_second_start_time(
