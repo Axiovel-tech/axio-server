@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from logging import Logger
 from math import inf, isfinite
+from struct import pack
 from time import monotonic, time
 from typing import Any, Sequence
 
@@ -22,7 +23,7 @@ from flockwave.gps.vectors import (
     VelocityNED,
 )
 from flockwave.spec.errors import FlockwaveErrorCode
-from trio import Event, TooSlowError, fail_after, move_on_after, sleep
+from trio import Event, Lock, TooSlowError, fail_after, move_on_after, sleep
 from trio_util import periodic
 
 from flockwave.server.command_handlers import (
@@ -95,7 +96,11 @@ from .enums import (
     RebootShutdownConditions,
     SkybrushUserCommand,
 )
-from .errors import MAVLinkExtensionError, ParameterNotFoundError
+from .errors import (
+    AutopilotNotIdentifiedError,
+    MAVLinkExtensionError,
+    ParameterNotFoundError,
+)
 from .ftp import MAVFTP
 from .log_download import MAVLinkLogDownloader
 from .packets import (
@@ -115,7 +120,13 @@ from .show_slot import (
     check_show_slot_version,
     write_show_slot,
 )
-from .types import MAVLinkMessage, PacketBroadcasterFn, PacketSenderFn, spec
+from .types import (
+    MAVLinkMessage,
+    PacketBroadcastCollectorFn,
+    PacketBroadcasterFn,
+    PacketSenderFn,
+    spec,
+)
 from .utils import (
     can_communicate_infer_from_heartbeat,
     log_id_for_uav,
@@ -131,6 +142,27 @@ SEC_TO_USEC = 1000000
 FORCE_MAGIC = 21196
 """Magic number to force an arming or disarming operation even if it is unsafe
 to do so."""
+
+AUTOPILOT_IDENTIFICATION_TIMEOUT = 3.0
+"""Seconds a parameter access waits for the first heartbeat (sent at 1 Hz)
+that names the autopilot of a UAV the server has just seen."""
+
+SCALED_IMU_TYPES = (
+    MAVMessageType.SCALED_IMU,
+    MAVMessageType.SCALED_IMU2,
+    MAVMessageType.SCALED_IMU3,
+)
+"""The messages that carry the readings of IMU 0, 1 and 2, temperature
+included."""
+
+IMU_TEMPERATURE_MAX_AGE = 5.0
+"""Seconds after which an IMU temperature is stale. AVCopter's show telemetry
+streams SCALED_IMU and SCALED_IMU2 at 1 Hz from boot; the server never asks."""
+
+ARMED_HEARTBEAT_MAX_AGE = 3.0
+"""Seconds after which the last heartbeat no longer tells whether the
+autopilot is armed: three missed 1 Hz ArduPilot heartbeats, Control's default
+"no telemetry" threshold."""
 
 nan = float("nan")
 """"Not a number" constant, used in some MAVLink messages to indicate a default
@@ -183,9 +215,19 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
     have thousands of drones and you know which autopilot they are using.
     """
 
+    broadcast_ack_timeout: float = 0.5
+    """Number of seconds to wait for the acknowledgments of a broadcast command
+    before sending it to each UAV that did not acknowledge it on its own
+    address."""
+
     broadcast_packet: PacketBroadcasterFn
     """A function that should be called by the driver whenever it wants to
     broadcast a packet. The function must be called with the packet to send.
+    """
+
+    broadcast_packet_and_collect_replies: PacketBroadcastCollectorFn
+    """A function that should be called by the driver whenever it wants to
+    broadcast a packet and collect the replies of some UAVs to it.
     """
 
     create_device_tree_mutator: Callable[[], DeviceTreeMutator]
@@ -231,6 +273,7 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
 
         self.autopilot_factory = None
         self.broadcast_packet = None  # type: ignore
+        self.broadcast_packet_and_collect_replies = None  # type: ignore
         self.create_device_tree_mutator = None  # type: ignore
         self.log = None  # type: ignore
         self.mandatory_custom_mode = None
@@ -240,10 +283,10 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
 
         self._default_timeout = 2
         self._default_retries = 10
-        self._default_delay = 0.1
 
-    async def broadcast_command_long_with_retries(
+    async def broadcast_command_long(
         self,
+        uavs: Sequence[MAVLinkUAV],
         command_id: int,
         param1: float = 0,
         param2: float = 0,
@@ -253,21 +296,15 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         param6: float = 0,
         param7: float = 0,
         *,
-        timeout: float | None = None,
-        retries: int | None = None,
-        delay: float | None = None,
         channel: str = Channel.PRIMARY,
-    ) -> None:
-        """Broadcasts a MAVLink command to all UAVs reachable on a given
-        communication channel a given number of times, without waiting for an
-        acknowledgment.
+    ) -> dict[MAVLinkUAV, int]:
+        """Broadcasts a MAVLink command once to all UAVs reachable on a given
+        communication channel and collects the acknowledgments of the given
+        UAVs.
 
-        Due to the broadcasting nature of this command, we cannot wait for
-        acknowledgments as we do not know how many acknowledgments we are
-        expecting.
-
-        Parameters:
-            target: the UAV to send the command to
+        Args:
+            uavs: the UAVs whose acknowledgments to collect
+            command_id: the command to send
             param1: the first parameter of the command
             param2: the second parameter of the command
             param3: the third parameter of the command
@@ -275,75 +312,112 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             param5: the fifth parameter of the command
             param6: the sixth parameter of the command
             param7: the seventh parameter of the command
-            timeout: timeout in seconds for _sending_ the command; `None` means
-                to use the default timeout for the driver
-            retries: number of times the command will be sent, no matter whether
-                a response is received or not; `None` means to use the default
-                retry count for the driver
-            delay: number of seconds to wait between sending attempts; `None`
-                means to use the default setting for the driver
             channel: the channel to send the command on
+
+        Returns:
+            the result (a ``MAV_RESULT``) that each UAV acknowledged the command
+            with within `broadcast_ack_timeout` seconds; UAVs that did not
+            acknowledge it are missing
 
         Raises:
             NotSupportedError: if the driver does not support broadcasting
         """
-        if self.broadcast_packet is None:
+        if self.broadcast_packet_and_collect_replies is None:
             raise NotSupportedError("This driver does not support broadcasting")
 
-        if timeout is None or timeout <= 0:
-            timeout = self._default_timeout
+        message = spec.command_long(
+            command=command_id,
+            param1=param1,
+            param2=param2,
+            param3=param3,
+            param4=param4,
+            param5=param5,
+            param6=param6,
+            param7=param7,
+            confirmation=0,
+            target_system=0,
+            target_component=0,
+        )
+        acks = await self.broadcast_packet_and_collect_replies(
+            message,
+            uavs,
+            ("COMMAND_ACK", {"command": command_id}),
+            timeout=self.broadcast_ack_timeout,
+            channel=channel,
+        )
+        return {uav: ack.result for uav, ack in acks.items()}
 
-        if retries is None or retries <= 0:
-            retries = self._default_retries
+    def _results_of_broadcast(
+        self,
+        uavs: Sequence[MAVLinkUAV],
+        acks: dict[MAVLinkUAV, int],
+        description: str,
+        send_single: Callable[[MAVLinkUAV], Awaitable[Any]],
+    ) -> dict[MAVLinkUAV, Any]:
+        """Turns the acknowledgments of a broadcast command into the result
+        of each UAV, and sends the command to each connected UAV that did not
+        acknowledge it on its own address, waiting for its acknowledgment there
+        as for any command sent to a single UAV.
 
-        if delay is None or delay < 0:
-            delay = self._default_delay
+        A UAV that did not acknowledge it and is no longer connected is not
+        sent the command again: the server keeps the last address of every UAV
+        it has heard, and a drone that went silent may since have been pointed
+        at another ground computer, whose operator now flies it from that
+        address.
 
-        tried, sent = 0, 0
+        Args:
+            uavs: the UAVs that the command was meant for
+            acks: the result that each UAV acknowledged the broadcast with
+            description: what the command does, for messages
+            send_single: sends the command to a single UAV and waits for its
+                acknowledgment
 
-        while tried < retries:
-            try:
-                with fail_after(timeout):
-                    message = spec.command_long(
-                        command=command_id,
-                        param1=param1,
-                        param2=param2,
-                        param3=param3,
-                        param4=param4,
-                        param5=param5,
-                        param6=param6,
-                        param7=param7,
-                        confirmation=0,
-                        target_system=0,
-                        target_component=0,
-                    )
-                    tried += 1
-                    await self.broadcast_packet(message, channel=channel)
-                    sent += 1
-            except TooSlowError:
-                pass
-
-            if delay > 0:
-                await sleep(delay)
-
-        if sent < tried:
-            if sent > 1:
-                self.log.warning(
-                    f"Tried to send broadcast command {tried} times but only "
-                    f"{sent} were successful"
+        Returns:
+            dictionary mapping each UAV to ``None`` if it accepted the command,
+            to an error if it refused it or is not connected, and to an
+            awaitable for the command sent to it on its own address if it did
+            not acknowledge the broadcast
+        """
+        results: dict[MAVLinkUAV, Any] = {}
+        silent: list[MAVLinkUAV] = []
+        gone: list[MAVLinkUAV] = []
+        for uav in uavs:
+            result = acks.get(uav)
+            if result is None and not uav.is_connected:
+                gone.append(uav)
+                results[uav] = RuntimeError(
+                    f"The drone did not acknowledge the {description} command "
+                    "and is not connected, so it was not sent again"
                 )
-            elif sent > 0:
-                self.log.warning(
-                    f"Tried to send broadcast command {tried} times but only "
-                    f"one was successful"
-                )
-            elif tried > 1:
-                self.log.warning(
-                    f"Tried to send broadcast command {tried} times but none "
-                    f"were successful"
+            elif result is None:
+                silent.append(uav)
+                results[uav] = send_single(uav)
+            elif result == MAVResult.ACCEPTED:
+                results[uav] = None
+            elif result == MAVResult.UNSUPPORTED:
+                results[uav] = NotSupportedError(
+                    f"The drone does not support the {description} command"
                 )
             else:
-                self.log.warning("Failed to send broadcast command")
+                results[uav] = RuntimeError(
+                    f"The drone refused the {description} command "
+                    f"({_mav_result_name(result)})"
+                )
+
+        if silent:
+            self.log.warning(
+                f"{len(silent)} of {len(uavs)} drones did not acknowledge the "
+                f"broadcast {description} command, sending it to them on their "
+                f"own addresses: {', '.join(uav.id for uav in silent)}"
+            )
+        if gone:
+            self.log.warning(
+                f"{len(gone)} of {len(uavs)} drones did not acknowledge the "
+                f"broadcast {description} command and are not connected, so it "
+                f"was not sent to them again: {', '.join(uav.id for uav in gone)}"
+            )
+
+        return results
 
     def create_uav(self, id: str) -> "MAVLinkUAV":
         """Creates a new UAV that is to be managed by this driver.
@@ -837,13 +911,23 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         return response
 
     async def _enter_low_power_mode_broadcast(
-        self, *, transport: TransportOptions | None = None
-    ) -> None:
+        self,
+        uavs: list[MAVLinkUAV],
+        *,
+        transport: TransportOptions | None = None,
+    ) -> dict[MAVLinkUAV, Any]:
         channel = transport_options_to_channel(transport)
-        await self.broadcast_command_long_with_retries(
+        acks = await self.broadcast_command_long(
+            uavs,
             MAVCommand.PREFLIGHT_REBOOT_SHUTDOWN,
             param1=126,  # request low power mode
             channel=channel,
+        )
+        return self._results_of_broadcast(
+            uavs,
+            acks,
+            "low-power mode",
+            partial(self._enter_low_power_mode_single, transport=transport),
         )
 
     async def _enter_low_power_mode_single(
@@ -887,15 +971,25 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         return await uav.get_version_info()
 
     async def _resume_from_low_power_mode_broadcast(
-        self, *, transport: TransportOptions | None = None
-    ) -> None:
+        self,
+        uavs: list[MAVLinkUAV],
+        *,
+        transport: TransportOptions | None = None,
+    ) -> dict[MAVLinkUAV, Any]:
         # This is not supported by standard MAVLink so it relies on a custom
         # protocol extension
         channel = transport_options_to_channel(transport)
-        await self.broadcast_command_long_with_retries(
+        acks = await self.broadcast_command_long(
+            uavs,
             MAVCommand.PREFLIGHT_REBOOT_SHUTDOWN,
             param1=127,  # resume autopilot
             channel=channel,
+        )
+        return self._results_of_broadcast(
+            uavs,
+            acks,
+            "wake-up",
+            partial(self._resume_from_low_power_mode_single, transport=transport),
         )
         # TODO(ntamas): shall we notify all the UAVs that they are about to
         # be resumed (i.e. _notify_rebooted_by_us())?
@@ -920,33 +1014,52 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
     ) -> None:
         await uav.fly_to(target)
 
-    async def _send_hover_signal_broadcast(self, *, transport=None) -> None:
+    async def _send_hover_signal_broadcast(
+        self, uavs: list[MAVLinkUAV], *, transport=None
+    ) -> dict[MAVLinkUAV, Any]:
         channel = transport_options_to_channel(transport)
 
         # TODO(ntamas): HACK HACK HACK This won't work for a PixHawk as we are
         # hardcoding the ArduCopter mode numbers here. If we wanted to do this
         # properly, we would not be able to broadcast because different UAVs
         # may have different autopilots and the mode numbers might be different.
-        base_mode, mode, submode = MAVModeFlag.CUSTOM_MODE_ENABLED, 16, 0
+        # BRAKE (17) holds position and altitude without reading the RC sticks;
+        # POSHOLD followed a throttle stick left at the bottom down to the floor.
+        base_mode, mode, submode = MAVModeFlag.CUSTOM_MODE_ENABLED, 17, 0
 
-        await self.broadcast_command_long_with_retries(
+        acks = await self.broadcast_command_long(
+            uavs,
             MAVCommand.DO_SET_MODE,
             param1=float(base_mode),
             param2=float(mode),
             param3=float(submode),
             channel=channel,
         )
+        return self._results_of_broadcast(
+            uavs,
+            acks,
+            "hold position",
+            partial(self._send_hover_signal_single, transport=transport),
+        )
 
     async def _send_hover_signal_single(
         self, uav: "MAVLinkUAV", *, transport=None
     ) -> None:
         channel = transport_options_to_channel(transport)
-        await uav.set_mode("pos hold", channel=channel)
+        await uav.set_mode("brake", channel=channel)
 
-    async def _send_landing_signal_broadcast(self, *, transport=None) -> None:
+    async def _send_landing_signal_broadcast(
+        self, uavs: list[MAVLinkUAV], *, transport=None
+    ) -> dict[MAVLinkUAV, Any]:
         channel = transport_options_to_channel(transport)
-        await self.broadcast_command_long_with_retries(
-            MAVCommand.NAV_LAND, channel=channel
+        acks = await self.broadcast_command_long(
+            uavs, MAVCommand.NAV_LAND, channel=channel
+        )
+        return self._results_of_broadcast(
+            uavs,
+            acks,
+            "land",
+            partial(self._send_landing_signal_single, transport=transport),
         )
 
     async def _send_landing_signal_single(
@@ -960,7 +1073,12 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             raise RuntimeError("Landing command failed")
 
     async def _send_light_or_sound_emission_signal_broadcast(
-        self, signals: list[str], duration: int, *, transport=None
+        self,
+        uavs: list[MAVLinkUAV],
+        signals: list[str],
+        duration: int,
+        *,
+        transport=None,
     ) -> None:
         channel = transport_options_to_channel(transport)
 
@@ -978,14 +1096,31 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             await self.send_packet(message, uav, channel=channel)
 
     async def _send_motor_start_stop_signal_broadcast(
-        self, start: bool, force: bool = False, *, transport=None
-    ) -> None:
+        self,
+        uavs: list[MAVLinkUAV],
+        start: bool,
+        force: bool = False,
+        *,
+        transport=None,
+    ) -> dict[MAVLinkUAV, Any]:
         channel = transport_options_to_channel(transport)
-        await self.broadcast_command_long_with_retries(
+        acks = await self.broadcast_command_long(
+            uavs,
             MAVCommand.COMPONENT_ARM_DISARM,
             1 if start else 0,
             FORCE_MAGIC if force else 0,
             channel=channel,
+        )
+        return self._results_of_broadcast(
+            uavs,
+            acks,
+            "arm" if start else "disarm",
+            partial(
+                self._send_motor_start_stop_signal_single,
+                start=start,
+                force=force,
+                transport=transport,
+            ),
         )
 
     async def _send_motor_start_stop_signal_single(
@@ -997,18 +1132,31 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         else:
             await uav.disarm(force=force, channel=channel)
 
-    async def _send_reset_signal_broadcast(self, component, *, transport=None) -> None:
+    async def _send_reset_signal_broadcast(
+        self, uavs: list[MAVLinkUAV], component, *, transport=None
+    ) -> dict[MAVLinkUAV, Any]:
         channel = transport_options_to_channel(transport)
 
         if not component:
             # Resetting all the UAVs, this is supported
-            await self.broadcast_command_long_with_retries(
+            acks = await self.broadcast_command_long(
+                uavs,
                 MAVCommand.PREFLIGHT_REBOOT_SHUTDOWN,
                 1,  # reboot autopilot
                 channel=channel,
             )
             # TODO(ntamas): shall we notify all the UAVs that they are about to
             # be rebooted (i.e. _notify_rebooted_by_us())?
+            return self._results_of_broadcast(
+                uavs,
+                acks,
+                "reboot",
+                partial(
+                    self._send_reset_signal_single,
+                    component=component,
+                    transport=transport,
+                ),
+            )
         else:
             # No per-component resets are implemented yet
             raise RuntimeError(f"Resetting {component!r} is not supported")
@@ -1025,10 +1173,18 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             # No per-component resets are implemented on this UAV yet
             raise RuntimeError(f"Resetting {component!r} is not supported")
 
-    async def _send_return_to_home_signal_broadcast(self, *, transport=None) -> None:
+    async def _send_return_to_home_signal_broadcast(
+        self, uavs: list[MAVLinkUAV], *, transport=None
+    ) -> dict[MAVLinkUAV, Any]:
         channel = transport_options_to_channel(transport)
-        await self.broadcast_command_long_with_retries(
-            MAVCommand.NAV_RETURN_TO_LAUNCH, channel=channel
+        acks = await self.broadcast_command_long(
+            uavs, MAVCommand.NAV_RETURN_TO_LAUNCH, channel=channel
+        )
+        return self._results_of_broadcast(
+            uavs,
+            acks,
+            "return to home",
+            partial(self._send_return_to_home_signal_single, transport=transport),
         )
 
     async def _send_return_to_home_signal_single(
@@ -1043,16 +1199,38 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         if not success:
             raise RuntimeError("Return to home command failed")
 
-    async def _send_shutdown_signal_broadcast(self, *, transport=None) -> None:
+    async def _send_shutdown_signal_broadcast(
+        self, uavs: list[MAVLinkUAV], *, transport=None
+    ) -> dict[MAVLinkUAV, Any]:
         channel = transport_options_to_channel(transport)
-        await self._send_motor_start_stop_signal_broadcast(
-            start=False, force=True, transport=transport
+        disarm_acks = await self.broadcast_command_long(
+            uavs,
+            MAVCommand.COMPONENT_ARM_DISARM,
+            0,
+            FORCE_MAGIC,
+            channel=channel,
         )
-        await self.broadcast_command_long_with_retries(
+        shutdown_acks = await self.broadcast_command_long(
+            uavs,
             MAVCommand.PREFLIGHT_REBOOT_SHUTDOWN,
             2,  # shutdown autopilot
             param6=RebootShutdownConditions.FORCE,
             channel=channel,
+        )
+
+        # A drone that missed either broadcast gets both on its own address
+        acks = {
+            uav: shutdown_acks[uav]
+            if disarm_acks[uav] == MAVResult.ACCEPTED
+            else disarm_acks[uav]
+            for uav in uavs
+            if uav in disarm_acks and uav in shutdown_acks
+        }
+        return self._results_of_broadcast(
+            uavs,
+            acks,
+            "shutdown",
+            partial(self._send_shutdown_signal_single, transport=transport),
         )
 
     async def _send_shutdown_signal_single(
@@ -1095,16 +1273,20 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
 
     async def _set_parameter_single(
         self, uav: "MAVLinkUAV", name: str, value: Any
-    ) -> None:
+    ) -> float:
         try:
             value_as_float = float(value)
         except ValueError:
             raise RuntimeError(f"Value of parameter {name!r} must be numeric") from None
-        await uav.set_parameter(name, value_as_float)
+        return await uav.set_parameter(name, value_as_float)
 
     async def _set_parameters_single(
         self, uav: "MAVLinkUAV", parameters: dict[str, Any]
     ) -> ProgressEvents[BulkParameterUploadResponse]:
+        # Outside both paths' per-batch and per-parameter error handling, so
+        # the client gets the reason ("not identified yet, retry").
+        if parameters:
+            await uav._wait_for_autopilot_identification()
         if self.use_bulk_parameter_uploads:
             parameters_as_float = {}
             for name, value in parameters.items():
@@ -1128,6 +1310,49 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         else:
             async for event in super()._set_parameters_single(uav, parameters):
                 yield event
+
+
+def _require_finite(name: str, value: float) -> None:
+    if not isfinite(value):
+        raise RuntimeError(f"Value of parameter {name!r} must be finite")
+
+
+def _mav_result_name(result: int) -> str:
+    """Returns the name of a ``MAV_RESULT`` value for messages."""
+    try:
+        return MAVResult(result).name
+    except ValueError:
+        return f"result {result}"
+
+
+def _require_float32(name: str, value: float) -> None:
+    """A MAVLink parameter travels as a 32-bit float; a value outside that
+    range cannot be sent, nor compared with what the vehicle reports."""
+    try:
+        pack("<f", value)
+    except OverflowError:
+        raise RuntimeError(
+            f"Value of parameter {name!r} does not fit a MAVLink parameter"
+        ) from None
+
+
+def _same_wire_value(received: float, sent: float) -> bool:
+    """Whether two PARAM_VALUE floats are the same 32-bit wire value."""
+    return pack("<f", received) == pack("<f", sent)
+
+
+def _param_value_matcher(
+    param_id: bytes, encoded_value: float
+) -> Callable[[MAVLinkMessage], bool]:
+    """Matches a PARAM_VALUE that reports ``encoded_value`` for ``param_id``."""
+    name = param_id.decode("utf-8", errors="replace")
+
+    def matches(message: MAVLinkMessage) -> bool:
+        return message.param_id == name and _same_wire_value(
+            message.param_value, encoded_value
+        )
+
+    return matches
 
 
 @dataclass
@@ -1203,6 +1428,12 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
     records may be cleared when we don't detect a heartbeat from the
     drone any more.
     """
+
+    _last_drone_show_status_at: float | None = None
+    """Monotonic timestamp of the latest drone-show status packet."""
+
+    _mavftp_lock: Lock
+    """Serializes MAVFTP connections whose cleanup resets all remote sessions."""
 
     _last_skybrush_status_info: DroneShowStatus | None = None
 
@@ -1296,7 +1527,9 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         self._battery = BatteryInfo()
         self._connected_event = Event()
         self._gps_fix = GPSFix()
+        self._last_drone_show_status_at = None
         self._last_messages = defaultdict(MAVLinkMessageRecord)
+        self._mavftp_lock = Lock()
         self._preflight_status = PreflightCheckInfo()
         self._position = GPSCoordinate()
         self._rssi_mode = RSSIMode.NONE
@@ -1306,6 +1539,10 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         self.send_log_message_to_gcs = nop
 
         self._reset_mavlink_version()
+
+    @property
+    def mavftp_lock(self) -> Lock:
+        return self._mavftp_lock
 
     def assign_to_network_and_system_id(self, network_id: str, system_id: int) -> None:
         """Assigns the UAV to the MAVLink network with the given network ID.
@@ -1478,6 +1715,27 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         """
         return await self._set_armed_state(False, force=force, channel=channel)
 
+    def get_armed_state(self, now: float | None = None) -> bool | None:
+        """Returns whether the autopilot reports itself armed in its last
+        heartbeat (``MAV_MODE_FLAG_SAFETY_ARMED``), or ``None`` when that is
+        not known: no heartbeat yet, the last one is older than
+        `ARMED_HEARTBEAT_MAX_AGE`, or it says the flight controller cannot
+        communicate (asleep, booting).
+
+        Only the autopilot component's heartbeats reach the UAV. This is not
+        ``DISARMED``, which tells whether the motor outputs are enabled (the
+        hardware safety switch).
+        """
+        heartbeat = self.get_last_message(MAVMessageType.HEARTBEAT)
+        if (
+            heartbeat is None
+            or self.get_age_of_message(MAVMessageType.HEARTBEAT, now)
+            > ARMED_HEARTBEAT_MAX_AGE
+            or not can_communicate_infer_from_heartbeat(heartbeat)
+        ):
+            return None
+        return bool(heartbeat.base_mode & MAVModeFlag.SAFETY_ARMED.value)
+
     def get_age_of_message(self, type: int, now: float | None = None) -> float:
         """Returns the number of seconds elapsed since we have last seen a
         message of the given type.
@@ -1486,6 +1744,38 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         if now is None:
             now = monotonic()
         return now - record.timestamp if record else inf
+
+    def get_age_of_drone_show_status(self, now: float | None = None) -> float:
+        """Return the age of the latest drone-show status packet."""
+        if now is None:
+            now = monotonic()
+        timestamp = self._last_drone_show_status_at
+        return now - timestamp if timestamp is not None else inf
+
+    def get_imu_temperatures(
+        self, max_age: float = IMU_TEMPERATURE_MAX_AGE
+    ) -> list[float | None]:
+        """Returns the die temperature of each IMU of the UAV in degrees
+        Celsius, IMU 0 first, from the SCALED_IMU messages it streams.
+
+        An IMU without a reading in the last `max_age` seconds, or one that
+        reports no temperature, is `None`. Trailing IMUs that never reported a
+        temperature are left out, so a UAV with no reading at all yields an
+        empty list, while one whose IMU 1 went silent yields `[t0, None]`.
+        """
+        now = monotonic()
+        temperatures: list[float | None] = []
+        reported = 0
+        for index, type in enumerate(SCALED_IMU_TYPES):
+            message = self.get_last_message(type)
+            # MAVLink: 0 means "no temperature"; an IMU at 0 °C sends 1 (0.01 °C)
+            if message is None or message.temperature == 0:
+                temperatures.append(None)
+                continue
+            reported = index + 1
+            fresh = self.get_age_of_message(type, now) <= max_age
+            temperatures.append(message.temperature / 100 if fresh else None)
+        return temperatures[:reported]
 
     async def get_geofence_status(self) -> GeofenceStatus:
         """Returns the status of the geofence of the UAV."""
@@ -1506,11 +1796,28 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
                 the parameter does not exist. Firmware that predates PARAM_ERROR
                 does not reply at all, which looks like a lost packet.
             TooSlowError: if the drone did not reply in time
+            AutopilotNotIdentifiedError: if no heartbeat arrived in time
         """
+        await self._wait_for_autopilot_identification()
         response = await self._get_parameter(name)
         return self._autopilot.decode_param_from_wire_representation(
             response.param_value, response.param_type
         )
+
+    async def _wait_for_autopilot_identification(self) -> None:
+        """Waits a few heartbeat periods for the first heartbeat if we do not
+        know the autopilot yet, because parameter values are encoded the way
+        the autopilot expects them.
+
+        Raises:
+            AutopilotNotIdentifiedError: if no heartbeat arrived in time
+        """
+        if not isinstance(self._autopilot, UnknownAutopilot):
+            return
+        with move_on_after(AUTOPILOT_IDENTIFICATION_TIMEOUT):
+            await self.wait_until_connected()
+        if self._connection_state is not ConnectionState.CONNECTED:
+            raise AutopilotNotIdentifiedError(self.id)
 
     async def _get_parameter(self, name: str) -> MAVLinkMessage:
         """Retrieves the value of a parameter from the UAV and returns a
@@ -1725,11 +2032,15 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         """
         return self._scheduled_takeoff_time_gps_time_of_week
 
-    async def _set_parameter_single(self, name: str, value: float) -> None:
-        """Sets the value of a single parameter on the UAV.
+    async def _set_parameter_single(self, name: str, value: float) -> float:
+        """Sets the value of a single parameter on the UAV and returns the
+        value the UAV confirmed.
 
         This function assumes that all sanity checks on the name and the value
         have already been performed by the caller.
+
+        Raises:
+            RuntimeError: if the UAV reports a value other than the one written
         """
         # We need to retrieve the current value of the parameter first because
         # we need its type
@@ -1739,37 +2050,48 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         encoded_value = self._autopilot.encode_param_to_wire_representation(
             value, param_type
         )
+        _require_float32(name, encoded_value)
 
         try:
-            # Try to set the new parameter value. In normal circumstances, we
-            # will get a PARAM_VALUE message in response, with the same
-            # parameter ID. However, in ArduPilot, when SERIALx_OPTIONS bit 10
-            # is set for the primary telemetry channel, we will _not_ get
-            # PARAM_VALUE messages, at least not in ArduPilot 4.4. In this case,
-            # we make one final attempt to read the parameter value explicitly.
-            await self.driver.send_packet_with_retries(
+            # Only a PARAM_VALUE carrying the written value confirms the write:
+            # a late reply to the read above carries the old value and must not
+            # end the wait while the PARAM_SET itself was lost on the link.
+            # ArduPilot sends no PARAM_VALUE at all when SERIALx_OPTIONS bit 10
+            # is set for the primary telemetry channel (seen in 4.4), so a
+            # timeout falls back to reading the parameter explicitly.
+            confirmed = await self.driver.send_packet_with_retries(
                 spec.param_set(
                     param_id=param_id,
                     param_value=encoded_value,
                     param_type=param_type,
                 ),
                 target=self,
-                wait_for_response=spec.param_value(param_id=param_id),
+                wait_for_response=(
+                    "PARAM_VALUE",
+                    _param_value_matcher(param_id, encoded_value),
+                ),
                 timeout=0.7,
             )
-
         except TooSlowError:
-            # This is where we try to recover
-            observed_value = await self.get_parameter(name)
-            if value != observed_value:
-                raise RuntimeError(
-                    f"Failed to set parameter {name!r}, "
-                    f"tried to set {value!r}, got {observed_value!r}"
-                ) from None
+            confirmed = await self._get_parameter(name)
 
-    async def set_parameter(self, name: str, value: float) -> None:
-        """Sets the value of a single parameter on the UAV."""
-        return await self.set_parameters({name: value})
+        observed_value = self._autopilot.decode_param_from_wire_representation(
+            confirmed.param_value, confirmed.param_type
+        )
+        if not _same_wire_value(confirmed.param_value, encoded_value):
+            raise RuntimeError(
+                f"Failed to set parameter {name!r}, "
+                f"tried to set {value!r}, got {observed_value!r}"
+            )
+        return observed_value
+
+    async def set_parameter(self, name: str, value: float) -> float:
+        """Sets the value of a single parameter on the UAV and returns the
+        value the UAV confirmed.
+        """
+        _require_finite(name, value)
+        await self._wait_for_autopilot_identification()
+        return await self._set_parameter_single(name, value)
 
     async def set_parameters(self, parameters: dict[str, float]) -> None:
         """Sets the value of multiple parameters on the UAV, preferably in a
@@ -1779,14 +2101,13 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         if not parameters:
             return
 
-        # Basic sanity check on the values
         for name, value in parameters.items():
-            if not isfinite(value):
-                raise RuntimeError(f"Value of parameter {name!r} must be finite")
+            _require_finite(name, value)
 
+        await self._wait_for_autopilot_identification()
         if len(parameters) > 1 and self._autopilot.supports_mavftp_parameter_upload:
             # Do a bulk upload
-            async with aclosing(MAVFTP.for_uav(self)) as ftp:
+            async with MAVFTP.use_for_uav(self) as ftp:
                 filename, contents = self._autopilot.prepare_mavftp_parameter_upload(
                     parameters
                 )
@@ -1855,7 +2176,7 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         ):
             yield event
 
-        self._clear_autopilot_capabilities()
+        self.invalidate_version_info()
 
     def handle_message_autopilot_version(self, message: MAVLinkMessage):
         """Handles an incoming MAVLink AUTOPILOT_VERSION message targeted at
@@ -1929,6 +2250,7 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
                 )
 
         self._scheduled_takeoff_authorization_scope = data.authorization_scope
+        self._last_drone_show_status_at = monotonic()
 
         debug = data.message.encode("utf-8")
 
@@ -2098,6 +2420,10 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         )
         self.notify_updated()
 
+    def handle_message_extended_sys_state(self, message: MAVLinkMessage):
+        """Stores the autopilot's landed state for safety-sensitive operations."""
+        self._store_message(message)
+
     def handle_message_gps_raw_int(self, message: MAVLinkMessage):
         num_sats = message.satellites_visible
 
@@ -2151,7 +2477,9 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         self.update_rssi(index=0, value=rssi)
 
     def handle_message_scaled_imu(self, message: MAVLinkMessage):
-        """Handles an incoming MAVLink SCALED_IMU message targeted at this UAV."""
+        """Handles an incoming MAVLink SCALED_IMU, SCALED_IMU2 or SCALED_IMU3
+        message targeted at this UAV."""
+        self._store_message(message)
         calib = self._compass_motor_interference_calibration
         if calib is not None:
             calib.handle_message_scaled_imu(message)
@@ -2281,6 +2609,8 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         """
         if can_communicate_infer_from_heartbeat(heartbeat):
             new_state = ConnectionState.CONNECTED
+            if not self.driver.assume_data_streams_configured:
+                self._configure_data_streams_soon(force=True)
         else:
             new_state = ConnectionState.SLEEPING
         self._set_connection_state(new_state, heartbeat)
@@ -2302,18 +2632,33 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         else:
             self._notify_rebooted_by_us()
 
-    async def reboot_after_update(self, channel: str = Channel.PRIMARY) -> None:
+    async def reboot_after_update(
+        self,
+        channel: str = Channel.PRIMARY,
+        *,
+        timeout: float | None = None,
+        retries: int | None = None,
+    ) -> None:
         """Reboots the autopilot of the UAV and keeps it in the bootloader
         until upgraded.
 
         This function should be called after an over-the-air update if the UAV
         supports over-the-air updates.
+
+        Parameters:
+            channel: the channel to send the command on
+            timeout: time to wait for each acknowledgment; `None` means to use
+                the default timeout of the driver
+            retries: maximum number of retries; `None` means to use the default
+                retry count of the driver
         """
         success = await self.driver.send_command_long(
             self,
             MAVCommand.PREFLIGHT_REBOOT_SHUTDOWN,
             3,  # reboot autopilot and stay in bootloader until updated
             channel=channel,
+            timeout=timeout,
+            retries=retries,
         )
         if not success:
             raise RuntimeError("Reset and update command failed")
@@ -2836,7 +3181,7 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         # The version read can take several retries: check again before writing
         self._ensure_disarmed_for_show_upload()
 
-        async with aclosing(MAVFTP.for_uav(self)) as ftp:
+        async with MAVFTP.use_for_uav(self) as ftp:
             await write_show_slot(ftp, data)
 
     def _ensure_disarmed_for_show_upload(self) -> None:
@@ -3074,6 +3419,7 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         """
         stream_rates = [
             (MAVMessageType.SYS_STATUS, 1),
+            (MAVMessageType.EXTENDED_SYS_STATE, 1),
             (MAVMessageType.GPS_RAW_INT, 1),
             (MAVMessageType.GLOBAL_POSITION_INT, 2),
         ]
@@ -3166,12 +3512,13 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         # Reset our internal state object of the compass calibration procedure
         self.compass_calibration.reset()
 
-    def _clear_autopilot_capabilities(self) -> None:
-        """Clears the cached autopilot capabilities and firmware version number
-        of the UAV.
+    def invalidate_version_info(self) -> None:
+        """Clears the cached autopilot firmware version information.
 
-        This function should be called after a firmware update to ensure that
-        we query the new firmware version after the update.
+        Called when the connection is lost and after a firmware update, so a
+        reflashed or replaced flight controller is never reported with the
+        identity cached before. Unless `autopilot_type` is configured, the next
+        heartbeat requests it again.
         """
         self._last_messages.pop(MAVMessageType.AUTOPILOT_VERSION, None)
 
@@ -3249,9 +3596,16 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
                 "Failed to arm the motors" if armed else "Failed to disarm the motors"
             )
 
+    def _update_status_timestamp(self) -> None:
+        self._status.armed = self.get_armed_state()
+        super()._update_status_timestamp()
+
     def _set_connection_state(
         self, value: ConnectionState, heartbeat: MAVLinkMessage | None
     ) -> None:
+        if value is ConnectionState.DISCONNECTED:
+            self._last_drone_show_status_at = None
+
         if self._connection_state is value:
             return
 
@@ -3275,6 +3629,9 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
             # was somehow reset and it does not "understand" MAVLink v2 in its new
             # configuration
             self._reset_mavlink_version()
+
+            # The flight controller may come back reflashed or replaced
+            self.invalidate_version_info()
 
         elif value is ConnectionState.CONNECTED:
             # We assume that the autopilot type stays the same even if we lost

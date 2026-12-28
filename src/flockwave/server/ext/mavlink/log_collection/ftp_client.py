@@ -20,8 +20,9 @@ __all__ = ("CHUNK_SIZE", "FTPClient", "FTPError", "ListingEntry")
 
 CHUNK_SIZE = 239
 
-BURST_LENGTH = 500
-"""Replies per BurstReadFile request in ArduPilot's MAVFTP server."""
+BURST_LENGTH = 2000
+"""Most replies per BurstReadFile request: 2000 since ArduPilot 4.7
+(a2656f7cc6), 500 before. The last one is flagged burst_complete."""
 
 _HEADER = Struct("<HBBBBBxI")
 
@@ -180,9 +181,8 @@ class FTPClient:
     async def burst(self, offset: int, sink: Callable[[int, bytes], None]) -> bool:
         """Requests one burst from the open file and passes each chunk to sink.
 
-        Returns whether the burst reached the end of the file. A burst that goes
-        quiet for the request timeout ends early; the caller requests the
-        missing ranges again.
+        Returns False when the burst went quiet for the request timeout before
+        it ended; the caller requests the missing ranges again.
         """
         seq = self._seq
         # Skip past every sequence number the burst can use so that late
@@ -216,7 +216,7 @@ class FTPClient:
                 raise reply.error(MAVFTPOpCode.BURST_READ_FILE)
             sink(reply.offset, reply.data)
             if reply.burst_complete:
-                return False
+                return True
 
     async def listdir(self, path: str) -> list[ListingEntry]:
         entries: list[ListingEntry] = []

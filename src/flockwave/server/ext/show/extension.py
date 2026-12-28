@@ -15,10 +15,24 @@ from flockwave.server.model.log import Severity
 from flockwave.server.tasks import wait_for_dict_items, wait_until
 
 from .clock import ClockSynchronizationHandler, ShowClock, ShowEndClock
-from .config import DroneShowConfiguration, LightConfiguration, StartMethod
+from .config import (
+    AuthorizationScope,
+    DroneShowConfiguration,
+    LightConfiguration,
+    StartMethod,
+)
 from .logging import ShowUploadLoggingMiddleware
 
-__all__ = ("construct", "dependencies", "description")
+__all__ = ("authorizes_flight", "construct", "dependencies", "description")
+
+
+def authorizes_flight(config: DroneShowConfiguration) -> bool:
+    """Whether a configuration lets the drones fly the show (live or
+    rehearsal; lights-only authorizations do not take off)."""
+    return config.authorized_to_start and config.authorization_scope in (
+        AuthorizationScope.LIVE,
+        AuthorizationScope.REHEARSAL,
+    )
 
 
 class DroneShowExtension(Extension):
@@ -59,6 +73,7 @@ class DroneShowExtension(Extension):
         self._show_tasks = None
 
         self._config = DroneShowConfiguration()
+        self._last_not_ready_warning: tuple[object, str] | None = None
         self._lights = LightConfiguration()
 
     def exports(self) -> dict[str, Any]:
@@ -70,6 +85,7 @@ class DroneShowExtension(Extension):
             "get_point_of_no_return_seconds": self._get_point_of_no_return_seconds,
             "is_start_locked": self._is_start_locked,
             "schedule_start": self._schedule_start,
+            "warn_start_not_ready": self._warn_start_not_ready,
         }
 
     def handle_SHOW_CFG(self, message, sender, hub):
@@ -115,7 +131,9 @@ class DroneShowExtension(Extension):
                         "live" if authorized else "none"
                     )
 
-            self._ensure_start_not_moved(config)
+            candidate = self._candidate(config)
+            self._ensure_start_not_moved(candidate)
+            self._ensure_anchors_allow_start(candidate)
             self._config.update_from_json(config)
             return hub.acknowledge(message)
         except Exception as ex:
@@ -238,6 +256,25 @@ class DroneShowExtension(Extension):
         ):
             self.app.request_to_send_SYS_MSG_message(message, severity=Severity.WARNING)
 
+    def _warn_start_not_ready(self, reason: str) -> None:
+        """Warns the operator that not every drone of the show is ready for the
+        scheduled start. The start time and the authorization stay as they are:
+        cancelling is the operator's decision (a drone may be left out on
+        purpose, and a short network starvation is not a reason to abort).
+        The same reason is reported once per scheduled start.
+
+        Args:
+            reason: which drones are not ready and why, for the operator
+        """
+        key = (self._config.start_time_on_clock, reason)
+        if key == getattr(self, "_last_not_ready_warning", None):
+            return
+        self._last_not_ready_warning = key
+        message = f"Not every drone of the show is ready: {reason}"
+        self.log.warning(message)
+        if self.app is not None:
+            self.app.request_to_send_SYS_MSG_message(message, severity=Severity.WARNING)
+
     def _get_clock(self) -> ShowClock | None:
         """Returns a reference to the show clock."""
         return self._clock
@@ -258,17 +295,26 @@ class DroneShowExtension(Extension):
                 "authorizationScope": self._config.authorization_scope.value,
             }
         }
-        self._ensure_start_not_moved(config)
+        candidate = self._candidate(config)
+        self._ensure_start_not_moved(candidate)
+        self._ensure_anchors_allow_start(candidate)
         self._config.update_from_json(config)
 
-    def _ensure_start_not_moved(self, config: Any) -> None:
-        """Raises an error if the given configuration update moves a locked
-        start. Clearing a locked start (aborting the show) is allowed.
-        """
-        if not self._is_start_locked() or not isinstance(config, dict):
-            return
+    def _candidate(self, config: Any) -> DroneShowConfiguration | None:
+        """The configuration a SHOW-SETCFG update would produce, for the
+        start guards to judge; None for an update that is not a dict."""
+        if not isinstance(config, dict):
+            return None
         updated = self._config.clone()
         updated.update_from_json(config)
+        return updated
+
+    def _ensure_start_not_moved(self, updated: DroneShowConfiguration | None) -> None:
+        """Raises an error if the updated configuration moves a locked
+        start. Clearing a locked start (aborting the show) is allowed.
+        """
+        if updated is None or not self._is_start_locked():
+            return
         if updated.start_time_on_clock is not None and (
             updated.clock != self._config.clock
             or updated.start_time_on_clock != self._config.start_time_on_clock
@@ -279,6 +325,52 @@ class DroneShowExtension(Extension):
                 f"The start is locked from T{point_of_no_return:.0f} s; only "
                 "abort (clear the start) is possible"
             )
+
+    def _ensure_anchors_allow_start(
+        self, updated: DroneShowConfiguration | None
+    ) -> None:
+        """Raises an error if the updated configuration authorizes a flight
+        (live or rehearsal), or gives an authorized one a new start or more
+        drones, while the rtls extension refuses it (the anchors are not
+        locked). An abort is never refused: revoking, and clearing an
+        existing start whatever else the update changes; nor is a
+        lights-only authorization or removing drones."""
+        if updated is None or not authorizes_flight(updated):
+            return
+        current = self._config
+        if authorizes_flight(current):
+            if (
+                updated.start_time_on_clock is None
+                and current.start_time_on_clock is not None
+            ):
+                return
+            added = {i for i in updated.uav_ids if i} - set(current.uav_ids)
+            if not added and (
+                updated.start_time_on_clock,
+                updated.clock,
+                updated.start_method,
+            ) == (
+                current.start_time_on_clock,
+                current.clock,
+                current.start_method,
+            ):
+                return
+        refusal = self._anchor_start_refusal()
+        if refusal is not None:
+            raise RuntimeError(f"Show start refused: {refusal}")
+
+    def _anchor_start_refusal(self) -> str | None:
+        """The rtls extension's reason to refuse a show start, None when it
+        has none or is not loaded (no RTLS cell, no requirement)."""
+        if self.app is None:
+            return None
+        try:
+            rtls = self.app.import_api("rtls")
+            if not rtls.loaded:
+                return None
+            return rtls.show_start_refusal()
+        except (AttributeError, KeyError, RuntimeError):
+            return None
 
     def _is_start_locked(self) -> bool:
         """Returns whether the show start is final: from the point of no
@@ -335,6 +427,15 @@ class DroneShowExtension(Extension):
         assert self.app is not None
         updated_signal = self.app.import_api("signals").get("show:config_updated")
         updated_signal.send(self, config=self._config.clone())
+
+        # Clients read the settings again: a start the server cancelled, or
+        # one that another client set, would not reach them otherwise
+        hub = self.app.message_hub
+        hub.enqueue_broadcast_message(
+            hub.create_notification(
+                {"type": "X-SHOW-CFG", "configuration": self._config.json}
+            )
+        )
 
     def _on_lights_updated(self, sender) -> None:
         """Handler that is called when the configuration of the LED lights was

@@ -5,13 +5,14 @@ MAVLink protocol.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from functools import partial
 from typing import TYPE_CHECKING, Any, overload
 
+import trio
+
 from flockwave.server.ext.base import UAVExtension
-from flockwave.server.ext.mavlink.fw_upload import FirmwareUpdateTarget
 from flockwave.server.ext.show.takeoff import TakeoffConfiguration
 from flockwave.server.ext.show.time import BinaryTimeAxisConfiguration
 from flockwave.server.ext.show.types import ShowExtensionAPI
@@ -24,6 +25,8 @@ from .autopilots import PX4, ArduPilot, ArduPilotWithSkybrush, Autopilot
 from .channel import use_mavlink_message_channel_factory
 from .driver import MAVLinkDriver, MAVLinkUAV
 from .errors import InvalidSigningKeyError
+from .firmware import ArduPilotOTAService
+from .firmware.backend import FirmwareUpdateConfiguration
 from .led_lights import LEDLightConfigurationSignalDispatcher
 from .network import MAVLinkNetwork
 from .packets import create_rc_override_packet
@@ -86,6 +89,7 @@ class MAVLinkDronesExtension(UAVExtension[MAVLinkDriver]):
         self._networks = {}
         self._start_method = None
         self._uavs = None
+        self._firmware_update_configuration = FirmwareUpdateConfiguration()
 
         self._led_light_configuration_signal_dispatcher = (
             LEDLightConfigurationSignalDispatcher()
@@ -150,19 +154,37 @@ class MAVLinkDronesExtension(UAVExtension[MAVLinkDriver]):
         driver.assume_data_streams_configured = assume_data_streams_configured
         driver.autopilot_factory = autopilot_factory
         driver.broadcast_packet = self._broadcast_packet
+        driver.broadcast_packet_and_collect_replies = (
+            self._broadcast_packet_and_collect_replies
+        )
         driver.create_device_tree_mutator = self.create_device_tree_mutation_context
         driver.log = self.log
         driver.mandatory_custom_mode = optional_int(configuration.get("custom_mode"))
         driver.run_in_background = self.run_in_background
         driver.send_packet = self._send_packet
         driver.use_bulk_parameter_uploads = use_bulk_parameter_uploads
+        self._firmware_update_configuration = FirmwareUpdateConfiguration.from_json(
+            configuration.get("firmware_update")
+        )
 
     def exports(self) -> dict[str, Any]:
         return {
             "find_network_by_id": self._find_network_by_id,
+            "get_imu_temperatures": self._get_imu_temperatures,
             "get_uav_ids_by_system_id": self._get_uav_ids_by_system_id,
             "use_mavlink_message_channel_factory": use_mavlink_message_channel_factory,
         }
+
+    def _get_imu_temperatures(self, uav_id: str) -> list[float | None]:
+        """Returns the die temperature of each IMU of the UAV with the given
+        ID in degrees Celsius, IMU 0 first, `None` for an IMU without a recent
+        reading; an empty list for an unknown UAV or one with no reading.
+        """
+        for network in (self._networks or {}).values():
+            for uav in network.uavs():
+                if uav.id == uav_id:
+                    return uav.get_imu_temperatures()
+        return []
 
     def _get_uav_ids_by_system_id(self) -> dict[int, str]:
         """Returns the IDs of every UAV the networks of this extension have
@@ -216,6 +238,16 @@ class MAVLinkDronesExtension(UAVExtension[MAVLinkDriver]):
         )
         show = app.import_api("show", ShowExtensionAPI)
         schedule.is_locked = lambda: show.is_start_locked()
+
+        # Warn (never cancel) when a drone of the show is not ready before the
+        # drones commit to the start
+        registry = app.object_registry
+
+        def find_uav(uav_id: str) -> object | None:
+            return registry.find_by_id(uav_id) if uav_id in registry else None
+
+        for network in networks.values():
+            network.use_start_gate(show.warn_start_not_ready, find_uav)
 
         # Create self._uavs only here and not in the constructor; this is to
         # ensure that we cannot accidentally register a UAV when the extension
@@ -309,43 +341,36 @@ class MAVLinkDronesExtension(UAVExtension[MAVLinkDriver]):
 
             try:
                 async with self.use_nursery() as nursery:
-                    # Create one task for each network
-                    for network in networks.values():
-                        nursery.start_soon(partial(network.run, **kwds))
+                    firmware_updates = ArduPilotOTAService(
+                        app,
+                        nursery,
+                        lambda: uavs,
+                        self._firmware_update_configuration,
+                    )
+                    with app.message_hub.use_message_handlers(
+                        {"X-AP-OTA": firmware_updates.handle_message}
+                    ):
+                        # Create one task for each network
+                        for network in networks.values():
+                            nursery.start_soon(partial(network.run, **kwds))
 
-                    # Create tasks for the signal dispatchers
-                    nursery.start_soon(
-                        self._led_light_configuration_signal_dispatcher.run
-                    )
-                    nursery.start_soon(self._takeoff_signal_dispatcher.run)
-                    nursery.start_soon(
-                        self._time_axis_configuration_signal_dispatcher.run
-                    )
+                        # Create tasks for the signal dispatchers
+                        nursery.start_soon(
+                            self._led_light_configuration_signal_dispatcher.run
+                        )
+                        nursery.start_soon(self._takeoff_signal_dispatcher.run)
+                        nursery.start_soon(
+                            self._time_axis_configuration_signal_dispatcher.run
+                        )
 
-                    # Create an additional task that periodically checks whether the UAVs
-                    # registered in the extension are still alive, and that sends
-                    # status summary signals to interested consumers (typically
-                    # the sidekick extension)
-                    nursery.start_soon(
-                        check_uavs_alive, uavs, status_summary_signal, self.log
-                    )
+                        # Periodically check whether UAVs are still alive.
+                        nursery.start_soon(
+                            check_uavs_alive, uavs, status_summary_signal, self.log
+                        )
+                        await trio.sleep_forever()
             finally:
                 for uav in uavs:
                     app.object_registry.remove(uav)
-
-    @staticmethod
-    @contextmanager
-    def use_firmware_update_support(api) -> Iterator[None]:
-        """Enhancer context manager that adds support for remote firmware updates
-        to virtual UAVs.
-        """
-        with ExitStack() as stack:
-            for target_id in FirmwareUpdateTarget:
-                target = api.create_target(
-                    id=target_id.value, name=target_id.describe()
-                )
-                stack.enter_context(api.use_target(target))
-            yield
 
     async def _broadcast_packet(
         self,
@@ -365,6 +390,63 @@ class MAVLinkDronesExtension(UAVExtension[MAVLinkDriver]):
 
         for network in self._networks.values():
             await network.broadcast_packet(spec, channel)
+
+    async def _broadcast_packet_and_collect_replies(
+        self,
+        spec: MAVLinkMessageSpecification,
+        uavs: Iterable[MAVLinkUAV],
+        reply: tuple[str, MAVLinkMessageMatcher],
+        *,
+        timeout: float,
+        channel: str | None = None,
+    ) -> dict[MAVLinkUAV, MAVLinkMessage]:
+        """Broadcasts a message to all the UAVs on all the networks managed by
+        this extension and collects the replies of the given UAVs.
+
+        Args:
+            spec: the specification of the MAVLink message to send
+            uavs: the UAVs whose replies to collect
+            reply: the type of the reply and a matcher that examines it further
+            timeout: number of seconds to wait for the replies after the
+                broadcast
+            channel: specifies the channel that the packet should be sent on;
+                defaults to the preferred channel of the network
+
+        Returns:
+            the reply of each UAV that replied in time; UAVs that did not reply,
+            and the UAVs of a network whose broadcast failed, are missing
+        """
+        if not self._networks:
+            raise RuntimeError("Cannot send packet; extension is not running")
+
+        uavs_by_network: dict[str, list[MAVLinkUAV]] = {}
+        for uav in uavs:
+            uavs_by_network.setdefault(uav.network_id, []).append(uav)
+
+        replies: dict[MAVLinkUAV, MAVLinkMessage] = {}
+
+        async def collect(network_id: str, network: MAVLinkNetwork) -> None:
+            try:
+                replies.update(
+                    await network.broadcast_packet_and_collect_replies(
+                        spec,
+                        uavs_by_network.get(network_id, ()),
+                        reply,
+                        timeout=timeout,
+                        channel=channel,
+                    )
+                )
+            except Exception:
+                assert self.log is not None
+                self.log.exception(
+                    "Failed to broadcast packet", extra={"id": network_id}
+                )
+
+        async with trio.open_nursery() as nursery:
+            for network_id, network in self._networks.items():
+                nursery.start_soon(collect, network_id, network)
+
+        return replies
 
     def _get_network_specifications_from_configuration(
         self, configuration

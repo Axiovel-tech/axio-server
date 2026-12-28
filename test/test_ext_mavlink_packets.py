@@ -145,3 +145,22 @@ def test_start_config_packet_clear_and_keep_have_no_milliseconds():
         )
     )
     assert kept == (0x7FFFFFFF, 1, 0x7FFFFFFF, 0)
+
+
+def test_status_message_of_a_drone_that_takes_off_after_the_show_start():
+    waiting = {
+        "flags": DroneShowStatusFlag.HAS_SHOW_FILE
+        | DroneShowStatusFlag.HAS_ORIGIN
+        | DroneShowStatusFlag.HAS_ORIENTATION
+        | DroneShowStatusFlag.HAS_START_TIME
+        | DroneShowStatusFlag.HAS_AUTHORIZATION_TO_START
+        | DroneShowStatusFlag.HAS_GEOFENCE,
+        "stage": DroneShowExecutionStage.WAIT_FOR_START_TIME,
+        "gps_fix": GPSFixType.FIX_3D,
+    }
+
+    before = DroneShowStatus(elapsed_time=-5, **waiting)
+    after = DroneShowStatus(elapsed_time=5, **waiting)
+
+    assert before.message.endswith("Countdown to show start")
+    assert after.message.endswith("Waiting for takeoff time")

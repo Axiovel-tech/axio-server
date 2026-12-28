@@ -1,8 +1,14 @@
 // Axiovel indoor show configuration: MAVLink drones positioned by the
-// RTLS-Link UWB system. Each Zephyr RTLS tag exposes the FC's MAVLink stream
-// on UDP 14550 and learns its peer from the first inbound datagram. The local
-// listener ports below are paired with unicast adapters to each tag because
-// wired-to-wireless broadcast is blocked on the bench AP.
+// RTLS-Link UWB system. Every tag bridges its flight controller's MAVLink to
+// this host on UDP 14550 (WIFI_UART_HOST / WIFI_UART_PORT), so one shared
+// listener serves the whole fleet and drones are told apart by system id.
+// 14550 is also the only port a tag listens on, so fleet-wide messages
+// (broadcast-mode commands, lights, the start configuration, the time axis
+// and the show schedule) are broadcast to 14550 too. The access point must
+// pass broadcast from the wired side to its wireless stations. Every drone on
+// a port obeys every server on it, so each person runs their stack on their
+// own ports (MAVLink, telemetry and Control, in AxioStack
+// repos/ops/axio-fleet/network.md); this file has the defaults.
 {
   "EXTENSIONS": {
     // Listen on all interfaces so Axio Control can connect from anywhere
@@ -11,33 +17,13 @@
     },
 
 
-    // RTLS-Link devices (anchors + tag) for the RTLS panel. Broadcast
-    // discovery does not work on this multi-homed host (see
-    // docs/bench-reliability-findings.md in the fw repo) -- static list.
-    // NOTE: DHCP shuffles these per power cycle; refresh when boards move.
+    // RTLS-Link devices (anchors + tags) for the RTLS panel. The boards
+    // stream to this host's MGMT_HOST:MGMT_PORT (the default listen_port)
+    // from boot and are found from that stream; "devices" lists only boards
+    // to heartbeat from startup (a wrong MGMT_HOST, or a stream another
+    // client took while the server was down).
     "rtls": {
-      "enabled": true,
-      // Passive presence trial 2026-07-16: track boards from their
-      // autonomous :3343 state advertisements; active hello slows to 60 s.
-      "passive": true,
-      "devices": [
-        "192.168.0.101",
-        "192.168.0.102",
-        "192.168.0.103",
-        "192.168.0.104",
-        "192.168.0.105",
-        "192.168.0.106",
-        "192.168.0.107",
-        "192.168.0.108",
-        "192.168.0.109",
-        "192.168.0.110",
-        "192.168.0.111",
-        "192.168.0.112",
-        "192.168.0.113",
-        "192.168.0.114",
-        "192.168.0.115",
-        "192.168.0.116"
-      ]
+      "enabled": true
     },
     // MAVLink-based drones via the RTLS-Link UART bridge
     "mavlink": {
@@ -47,10 +33,15 @@
           "connections": [
             // The RTLS-Link tags bridge their flight controllers' MAVLink
             // to this host on UDP 14550 (matches the "rtls-link mavlink"
-            // ufw allow rule on enp2s0); one shared listener on all
-            // interfaces replaces the former per-drone localhost ports,
-            // which never saw the board-network traffic.
-            "udp-listen://:14550?broadcast_port=14555"
+            // ufw allow rule on enp2s0). One shared listener on this host's
+            // fixed address in the board network (the private AP's subnet)
+            // replaces the former per-drone localhost ports, which never saw
+            // the board-network traffic. Binding to the subnet makes every
+            // broadcast go to the subnet's broadcast address from the start,
+            // so none leaves through another interface (e.g. office Wi-Fi).
+            // Broadcasts go to the tags' bridge port; the outdoor configs
+            // keep 14555.
+            "udp-listen://:14550?subnet=192.168.0.0/24&broadcast_port=14550"
           ]
         }
       }

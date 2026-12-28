@@ -9,9 +9,9 @@ pushed back through ``_process_datagram``. No sockets are involved.
 """
 
 import logging
+import math
 import socket
 import struct
-import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -21,20 +21,26 @@ import pytest
 import rtlslink as rtlslink_module
 import trio
 import trio.testing
+from rtls_support import (
+    DEVICE_ADDRESS,
+    DEVICE_SYSID,
+    FakeDevice,
+    StubApp,
+    StubBeaconAPI,
+    StubMessageHub,
+    discover,
+    make_message,
+    set_fake_param,
+)
 from rtlslink.dialect import load_dialect
 from rtlslink.protocol import (
     PARAM_ACK_FAILED,
     PARAM_ACK_VALUE_UNSUPPORTED,
-    PARAM_TYPE_CUSTOM,
-    PARAM_TYPE_INT32,
-    PARAM_TYPE_REAL32,
     PARAM_TYPE_UINT8,
-    RTLS_COMPONENT_ID,
     ProtocolEvent,
     RtlsProtocol,
     encode_param_value,
     param_type_from_name,
-    raw_field_bytes,
 )
 
 from flockwave.server.ext.rtls.extension import (
@@ -42,200 +48,12 @@ from flockwave.server.ext.rtls.extension import (
     REFILL_MAX_ATTEMPTS,
     REFILL_READ_SPACING,
     SLEEP_PIN_TIMEOUT,
+    STATS_STALE_AFTER,
     RtlsExtension,
-    _configured_addresses,
-    _load_advertisement_parser,
-    _presence_config,
     _stats_json,
 )
 from flockwave.server.message_hub import MessageHub
 from flockwave.server.model.builders import FlockwaveMessageBuilder
-
-DEVICE_SYSID = 42
-DEVICE_ADDRESS = ("192.168.4.42", 3333)
-
-
-class FakeDevice:
-    """Scripted rtls-link device: parses the datagrams the server sends
-    and produces the MAVLink replies a real firmware would."""
-
-    def __init__(self, dialect, system_id: int = DEVICE_SYSID):
-        self.dialect = dialect
-        self.system_id = system_id
-        self.address = DEVICE_ADDRESS
-        self._mav = dialect.MAVLink(
-            None, srcSystem=system_id, srcComponent=RTLS_COMPONENT_ID
-        )
-        self._parser = dialect.MAVLink(None)
-        self._parser.robust_parsing = True
-
-        # name -> (raw value bytes, MAV_PARAM_EXT_TYPE code)
-        self.params: dict[str, tuple[bytes, int]] = {
-            "MAV_SYS_ID": (bytes([system_id]), PARAM_TYPE_UINT8),
-            "UWB_CH": (struct.pack("<i", 5), PARAM_TYPE_INT32),
-            "POS_X": (struct.pack("<f", 1.5), PARAM_TYPE_REAL32),
-            "FW_VERSION": (b"1.2.3", PARAM_TYPE_CUSTOM),
-            "SLEEP": (bytes([0]), PARAM_TYPE_UINT8),
-        }
-
-        self.respond_to_list = True
-        self.respond_to_read = True
-        #: parameter names omitted from full-list responses, simulating
-        #: the datagrams a real dump loses to UDP under the startup burst
-        self.drop_from_list: set[str] = set()
-        #: every parameter name the server asked for with a targeted
-        #: PARAM_EXT_REQUEST_READ, in arrival order (recorded even while
-        #: ``respond_to_read`` is off)
-        self.read_requests: list[str] = []
-        self.respond_to_set = True
-        self.set_result = 0  # PARAM_ACK_ACCEPTED
-        #: emulate the firmware's arming gate: a SLEEP=1 write is acked
-        #: but flipped back to 0, as the real device does while armed
-        self.refuse_sleep = False
-
-    @property
-    def sleeping(self) -> bool:
-        return self.params["SLEEP"][0][:1] == b"\x01"
-
-    def heartbeat(self) -> bytes:
-        d = self.dialect
-        # a sleeping device advertises STANDBY, like the firmware
-        status = d.MAV_STATE_STANDBY if self.sleeping else d.MAV_STATE_ACTIVE
-        message = d.MAVLink_heartbeat_message(
-            type=d.MAV_TYPE_GENERIC,
-            autopilot=d.MAV_AUTOPILOT_INVALID,
-            base_mode=0,
-            custom_mode=0,
-            system_status=status,
-            mavlink_version=3,
-        )
-        return bytes(message.pack(self._mav))
-
-    def named_value_float(
-        self, name: str, value: float, time_boot_ms: int = 0
-    ) -> bytes:
-        """One NAMED_VALUE_FLOAT, as the firmware emits per health stat."""
-        message = self.dialect.MAVLink_named_value_float_message(
-            time_boot_ms=time_boot_ms,
-            name=name.encode(),
-            value=value,
-        )
-        return bytes(message.pack(self._mav))
-
-    def handle(self, data: bytes) -> list[bytes]:
-        out: list[bytes] = []
-        for message in self._parser.parse_buffer(data) or []:
-            kind = message.get_type()
-            if kind == "PARAM_EXT_REQUEST_LIST" and self.respond_to_list:
-                for index, name in enumerate(self.params):
-                    if name in self.drop_from_list:
-                        continue
-                    out.append(self._param_value(name, index))
-            elif kind == "PARAM_EXT_REQUEST_READ":
-                name = message.param_id
-                self.read_requests.append(name)
-                if self.respond_to_read and name in self.params:
-                    index = list(self.params).index(name)
-                    out.append(self._param_value(name, index))
-            elif kind == "PARAM_EXT_SET" and self.respond_to_set:
-                name = message.param_id
-                value = raw_field_bytes(message, "param_value") or b""
-                if self.set_result == 0 and name in self.params:
-                    width = len(self.params[name][0])
-                    self.params[name] = (value[:width], message.param_type)
-                out.append(
-                    self._param_ack(name, value, message.param_type, self.set_result)
-                )
-                if name == "SLEEP" and self.refuse_sleep and self.sleeping:
-                    # the arming gate runs after the ack on the firmware
-                    self.params["SLEEP"] = (bytes([0]), PARAM_TYPE_UINT8)
-        return out
-
-    def _param_value(self, name: str, index: int) -> bytes:
-        value, param_type = self.params[name]
-        message = self.dialect.MAVLink_param_ext_value_message(
-            param_id=name.encode(),
-            param_value=value,
-            param_type=param_type,
-            param_count=len(self.params),
-            param_index=index,
-        )
-        return bytes(message.pack(self._mav))
-
-    def _param_ack(
-        self, name: str, value: bytes, param_type: int, result: int
-    ) -> bytes:
-        message = self.dialect.MAVLink_param_ext_ack_message(
-            param_id=name.encode(),
-            param_value=value,
-            param_type=param_type,
-            param_result=result,
-        )
-        return bytes(message.pack(self._mav))
-
-
-class StubMessageHub:
-    """Captures the notifications that the extension broadcasts."""
-
-    def __init__(self):
-        self.broadcasts = []
-        #: when set, enqueue_broadcast_message emulates a full TX queue by
-        #: dropping the notification, like the real hub does on overflow
-        self.full = False
-
-    def create_notification(self, body=None):
-        return body
-
-    async def broadcast_message(self, message):
-        self.broadcasts.append(message)
-
-    def enqueue_broadcast_message(self, message):
-        # the real hub's send_nowait drops the message when the queue is
-        # full instead of blocking the caller
-        if not self.full:
-            self.broadcasts.append(message)
-
-
-class StubApp:
-    def __init__(self):
-        self.message_hub = StubMessageHub()
-
-
-class StubBeaconBasicProperties:
-    def __init__(self, name=""):
-        self.name = name
-
-
-class StubBeacon:
-    def __init__(self, id):
-        self.id = id
-        self.basic_properties = StubBeaconBasicProperties()
-        self.position = None
-        self.active = False
-
-    def update_status(self, position=None, heading=None, active=None):
-        if position is not None:
-            self.position = position
-        if active is not None:
-            self.active = bool(active)
-
-
-class StubBeaconAPI:
-    """Stands in for the beacon-registry API the extension imports: ``use``
-    yields a beacon and removes it again when its context exits, mirroring the
-    real registry-backed context manager."""
-
-    def __init__(self):
-        self.beacons = {}
-
-    @contextmanager
-    def use(self, beacon_id):
-        beacon = StubBeacon(beacon_id)
-        self.beacons[beacon_id] = beacon
-        try:
-            yield beacon
-        finally:
-            self.beacons.pop(beacon_id, None)
 
 
 @pytest.fixture(scope="module")
@@ -272,21 +90,9 @@ def extension(dialect, device):
     return ext
 
 
-async def discover(extension, device):
-    """Feeds a device heartbeat into the extension; the extension then
-    auto-fetches the parameter list, exactly as the run loop would."""
-    await extension._process_datagram(
-        device.heartbeat(), device.address, time.monotonic()
-    )
-
-
 @pytest.fixture
 def autojump_clock():
     return trio.testing.MockClock(autojump_threshold=0)
-
-
-def make_message(builder, body):
-    return builder.create_message(body)
 
 
 async def test_run_without_app_fails_fast(dialect):
@@ -299,12 +105,6 @@ async def test_run_without_app_fails_fast(dialect):
         await ext.run(None, {}, None)
 
 
-def set_fake_param(device, name, value, param_type_name):
-    """Write a parameter into a FakeDevice's wire store (raw bytes + type)."""
-    param_type = param_type_from_name(param_type_name)
-    device.params[name] = (encode_param_value(value, param_type), param_type)
-
-
 def set_cached_param(device, name, value, param_type_name):
     """Write a parameter into a bare device's server-side cache (a
     SimpleNamespace standing in for an RtlsDevice)."""
@@ -313,27 +113,30 @@ def set_cached_param(device, name, value, param_type_name):
     device.param_types[name] = param_type
 
 
+#: the cell code every device of the verify fleet runs, its anchors and the
+#: survey they are on: four, which a position takes
+SESSION_CODE = 0x123456
+SURVEY_ID = 4
+VERIFY_ANCHORS = (200, 201, 202, 203)
+
+
 def add_rtls_cell_params(device, *, role=1, uwb_mac=254):
-    """Give a FakeDevice a full RTLS cell: a role, its own MAC, the cell
-    origin and a two-anchor NED table (A1 carries a survey bias)."""
-    for name, value, param_type in (
+    """Give a FakeDevice a role, its own MAC and the cell origin; an anchor
+    also the two-row MAC table of its stored session. A tag holds no table."""
+    params = [
         ("UWB_ROLE", role, "uint8"),
         ("UWB_MAC", uwb_mac, "uint16"),
         ("ORIGIN_LAT_E7", 413900000, "int32"),
         ("ORIGIN_LON_E7", 21500000, "int32"),
         ("ORIGIN_ALT_MM", 10000, "int32"),
-        ("UWB_AN_COUNT", 2, "uint8"),
-        ("UWB_AN0_X", -10.0, "real32"),
-        ("UWB_AN0_Y", -10.0, "real32"),
-        ("UWB_AN0_Z", 0.0, "real32"),
-        ("UWB_AN0_MAC", 1, "uint16"),
-        ("UWB_AN0_BIAS_M", 0.0, "real32"),
-        ("UWB_AN1_X", 10.0, "real32"),
-        ("UWB_AN1_Y", 10.0, "real32"),
-        ("UWB_AN1_Z", -4.8, "real32"),
-        ("UWB_AN1_MAC", 2, "uint16"),
-        ("UWB_AN1_BIAS_M", -0.3, "real32"),
-    ):
+    ]
+    if role != 1:
+        params += [
+            ("UWB_AN_COUNT", 2, "uint8"),
+            ("UWB_AN0_MAC", 1, "uint16"),
+            ("UWB_AN1_MAC", 2, "uint16"),
+        ]
+    for name, value, param_type in params:
         set_fake_param(device, name, value, param_type)
 
 
@@ -361,7 +164,52 @@ def add_anchor_device(extension, system_id, *, role, uwb_mac):
 async def test_inf_empty_before_discovery(extension, builder, hub):
     message = make_message(builder, {"type": "X-RTLS-INF"})
     response = await extension._handle_RTLS_INF(message, None, hub)
-    assert response.body == {"type": "X-RTLS-INF", "status": {}, "anchors": []}
+    assert response.body == {
+        "type": "X-RTLS-INF",
+        "status": {},
+        "anchors": [],
+        "survey": {
+            "id": None,
+            "anchors": 0,
+            "notSurveyed": [],
+            "otherSurvey": [],
+            "excluding": {},
+            "rangeDeviation": [],
+            "rangeDanger": [],
+        },
+        "anchorLock": {
+            "locked": False,
+            "lockedCount": 0,
+            "anchorCount": 0,
+            "unlocked": [],
+            "showGate": {
+                "required": True,
+                "refused": True,
+                "reason": "no anchors locked; lock them in Control first",
+            },
+        },
+        "cellSettings": {
+            "rateHz": None,
+            "blockMs": None,
+            "txGain": None,
+            "reference": None,
+            "differ": [],
+            "unknown": [],
+        },
+    }
+
+
+async def test_unlisted_board_is_found_from_its_stream(dialect, device):
+    ext = RtlsExtension()
+    ext._protocol = RtlsProtocol(dialect, targets=[])
+    ext.app = StubApp()
+    ext._send = lambda payload, address: trio.lowlevel.checkpoint()
+
+    await ext._process_datagram(device.heartbeat(), device.address, time.monotonic())
+
+    assert device.system_id in ext._protocol.devices
+    polled = ext._protocol.poll(time.monotonic() + 60)
+    assert device.address in [address for _, address in polled]
 
 
 async def test_inf_lists_discovered_devices(extension, device, builder, hub):
@@ -401,188 +249,11 @@ async def test_inf_includes_rtls_role_and_name(extension, device, builder, hub):
     assert entry["name"] == "RTLS anchor A0"
 
 
-async def test_inf_site_anchor_list(extension, device, builder, hub):
-    add_rtls_cell_params(device)  # tag, role=1
-    extension._beacon_api = StubBeaconAPI()
-    await discover(extension, device)
-
-    message = make_message(builder, {"type": "X-RTLS-INF"})
-    response = await extension._handle_RTLS_INF(message, None, hub)
-
-    anchors = {a["id"]: a for a in response.body["anchors"]}
-    assert set(anchors) == {
-        "rtls::default::anchor_0",
-        "rtls::default::anchor_1",
-    }
-    a1 = anchors["rtls::default::anchor_1"]
-    assert a1["cell"] == "default"
-    assert a1["index"] == 1
-    assert a1["mac"] == 2
-    # no live anchor device online yet
-    assert a1["active"] is False
-    # origin + NED projected to global
-    assert a1["position"]["lat"] == pytest.approx(41.3900898)
-    assert a1["position"]["lon"] == pytest.approx(2.1501197)
-    assert a1["position"]["amsl"] == pytest.approx(14.8)
-
-
-async def test_inf_site_anchor_list_without_beacon_registration(
-    extension, device, builder, hub
-):
-    # register_beacons:false leaves _beacon_api None, but the X-RTLS-INF site
-    # anchors list must still mirror the tag's advertised cell geometry (the
-    # flag only disables the beacon-layer publication, not the anchors list).
-    add_rtls_cell_params(device)  # tag, role=1
-    assert extension._beacon_api is None
-    await discover(extension, device)
-
-    message = make_message(builder, {"type": "X-RTLS-INF"})
-    response = await extension._handle_RTLS_INF(message, None, hub)
-
-    anchors = {a["id"]: a for a in response.body["anchors"]}
-    assert set(anchors) == {
-        "rtls::default::anchor_0",
-        "rtls::default::anchor_1",
-    }
-
-
-async def test_site_anchor_active_when_anchor_device_online(
-    extension, device, builder, hub
-):
-    add_rtls_cell_params(device)
-    extension._beacon_api = StubBeaconAPI()
-    await discover(extension, device)
-
-    # anchor A1's MAC (2) comes online as a live responder
-    add_anchor_device(extension, 102, role=3, uwb_mac=2)
-    extension._refresh_anchor_cells()
-
-    message = make_message(builder, {"type": "X-RTLS-INF"})
-    response = await extension._handle_RTLS_INF(message, None, hub)
-    anchors = {a["id"]: a for a in response.body["anchors"]}
-    assert anchors["rtls::default::anchor_1"]["active"] is True
-    assert anchors["rtls::default::anchor_0"]["active"] is False
-
-
-async def test_param_cache_registers_configured_anchors_as_beacons(extension, device):
-    add_rtls_cell_params(device)
-    extension._beacon_api = StubBeaconAPI()
-    await discover(extension, device)
-
-    api = extension._beacon_api
-    assert set(api.beacons) == {
-        "rtls::default::anchor_0",
-        "rtls::default::anchor_1",
-    }
-    anchor1 = api.beacons["rtls::default::anchor_1"]
-    assert anchor1.basic_properties.name == "RTLS A1"
-    assert anchor1.active is False
-    assert anchor1.position.lat == pytest.approx(41.3900898)
-    assert anchor1.position.lon == pytest.approx(2.1501197)
-    assert anchor1.position.amsl == pytest.approx(14.8)
-
-
-async def test_anchor_beacon_active_reflects_associated_anchor_device(
-    extension, device
-):
-    add_rtls_cell_params(device)
-    extension._beacon_api = StubBeaconAPI()
-    await discover(extension, device)
-    anchor1 = extension._beacon_api.beacons["rtls::default::anchor_1"]
-    assert anchor1.active is False
-
-    anchor_device = add_anchor_device(extension, 102, role=3, uwb_mac=2)
-    extension._refresh_anchor_cells()
-    assert anchor1.active is True
-
-    # the anchor process dies -> its beacon goes inactive again
-    extension._protocol.devices.pop(anchor_device.system_id)
-    extension._handle_lost(ProtocolEvent("lost", anchor_device.system_id))
-    assert anchor1.active is False
-
-
 async def test_invalid_role_does_not_register_anchor_beacons(extension, device):
     add_rtls_cell_params(device, role=99)
     extension._beacon_api = StubBeaconAPI()
     await discover(extension, device)
     assert extension._beacon_api.beacons == {}
-
-
-async def test_complete_cell_without_role_registers_legacy_tag_beacons(
-    extension, device
-):
-    add_rtls_cell_params(device)
-    device.params.pop("UWB_ROLE")
-    device.param_count = len(device.params)
-    extension._beacon_api = StubBeaconAPI()
-    await discover(extension, device)
-    assert "rtls::default::anchor_1" in extension._beacon_api.beacons
-
-
-async def test_source_tag_role_change_drops_anchor_beacons(extension, device):
-    add_rtls_cell_params(device)
-    extension._beacon_api = StubBeaconAPI()
-    await discover(extension, device)
-    assert "rtls::default::anchor_1" in extension._beacon_api.beacons
-
-    # the tag is re-roled into an anchor: it no longer sources the cell
-    result = await extension.set_param(DEVICE_SYSID, "UWB_ROLE", 3, "uint8")
-    assert result["accepted"] is True
-    assert extension._beacon_api.beacons == {}
-
-
-async def test_lost_source_tag_drops_anchor_beacons(extension, device):
-    add_rtls_cell_params(device)
-    extension._beacon_api = StubBeaconAPI()
-    await discover(extension, device)
-    assert "rtls::default::anchor_1" in extension._beacon_api.beacons
-
-    events = extension._protocol.expire(time.monotonic() + 1000)
-    assert [event.kind for event in events] == ["lost"]
-    for event in events:
-        extension._handle_lost(event)
-    assert extension._beacon_api.beacons == {}
-
-
-async def test_lost_source_tag_falls_back_to_another_live_tag(extension, device):
-    add_rtls_cell_params(device)
-    extension._beacon_api = StubBeaconAPI()
-    await discover(extension, device)
-    assert extension._anchor_cell_sources["default"] == DEVICE_SYSID
-
-    # a second tag carries the same cell but a moved A1
-    other = SimpleNamespace(
-        system_id=99,
-        address=("192.168.4.99", 3333),
-        last_seen=time.monotonic(),
-        params=dict(extension._protocol.devices[DEVICE_SYSID].params),
-        param_types=dict(extension._protocol.devices[DEVICE_SYSID].param_types),
-        param_count=extension._protocol.devices[DEVICE_SYSID].param_count,
-    )
-    set_cached_param(other, "UWB_AN1_X", 20.0, "real32")
-    extension._protocol.devices[other.system_id] = other
-
-    extension._protocol.devices.pop(DEVICE_SYSID)
-    extension._handle_lost(ProtocolEvent("lost", DEVICE_SYSID))
-
-    # the cell re-homes onto the surviving tag and re-projects from its geometry
-    assert extension._anchor_cell_sources["default"] == other.system_id
-    anchor1 = extension._beacon_api.beacons["rtls::default::anchor_1"]
-    assert anchor1.position.lat == pytest.approx(41.3901797)
-
-
-async def test_anchor_beacon_refreshes_after_param_set(extension, device):
-    add_rtls_cell_params(device)
-    extension._beacon_api = StubBeaconAPI()
-    await discover(extension, device)
-
-    result = await extension.set_param(DEVICE_SYSID, "UWB_AN1_X", 20.0, "real32")
-    assert result["accepted"] is True
-
-    anchor1 = extension._beacon_api.beacons["rtls::default::anchor_1"]
-    assert anchor1.position.lat == pytest.approx(41.3901797)
-    assert anchor1.position.lon == pytest.approx(2.1501197)
-    assert anchor1.position.amsl == pytest.approx(14.8)
 
 
 # ---- identity-param snapshot refill -------------------------------------
@@ -690,7 +361,7 @@ async def test_refill_skips_complete_but_unmatched_anchor(extension, device):
 
 
 async def test_refill_ignores_lost_non_identity_params(extension, device):
-    # a lossy dump that only lost params irrelevant to naming/geometry
+    # a lossy dump that only lost params irrelevant to naming
     # must not trigger any targeted reads
     add_anchor_identity_params(device)
     device.drop_from_list = {"POS_X", "UWB_CH"}
@@ -716,34 +387,34 @@ async def test_refill_skips_count_complete_snapshot(extension, device):
     assert DEVICE_SYSID not in extension._refill
 
 
-async def test_refill_restores_tag_cell_and_beacons(extension, device):
-    add_rtls_cell_params(device)  # tag, full cell
-    extension._beacon_api = StubBeaconAPI()
-    # the lossy dump punched holes in the origin AND the per-anchor
-    # table (cell_from_params needs the NED triple of every counted
-    # anchor, and the MAC drives the beacon's active matching)
-    device.drop_from_list = {"ORIGIN_LAT_E7", "UWB_AN1_X", "UWB_AN1_MAC"}
+async def test_refill_restores_a_tags_origin(extension, device):
+    add_rtls_cell_params(device)
+    device.drop_from_list = {"ORIGIN_LAT_E7"}
     await discover(extension, device)
-    # the incomplete cell geometry renders no beacons
-    assert extension._beacon_api.beacons == {}
+    cached = extension._protocol.devices[DEVICE_SYSID]
+    assert "ORIGIN_LAT_E7" not in cached.params
 
     device.read_requests.clear()
     await extension._poll_param_refill(time.monotonic() + REFILL_INITIAL_DELAY + 1)
 
-    # CELL_ID and POS_YAW_DEG are geometry-consistency identity params
-    # now; this fake registry has neither, so the first round requests
-    # them (fruitlessly) too — and once the answered reads make the
-    # snapshot count-complete again, absence is authoritative and the
-    # refill entry is dropped as before
-    assert sorted(device.read_requests) == [
-        "CELL_ID",
-        "ORIGIN_LAT_E7",
-        "POS_YAW_DEG",
-        "UWB_AN1_MAC",
-        "UWB_AN1_X",
-    ]
-    assert "rtls::default::anchor_1" in extension._beacon_api.beacons
+    # CELL_ID and POS_YAW_DEG are identity params too; this fake registry
+    # has neither, so the first round requests them (fruitlessly) — and
+    # once the answered reads make the snapshot count-complete again,
+    # absence is authoritative and the refill entry is dropped
+    assert sorted(device.read_requests) == ["CELL_ID", "ORIGIN_LAT_E7", "POS_YAW_DEG"]
+    assert "ORIGIN_LAT_E7" in cached.params
     assert DEVICE_SYSID not in extension._refill
+
+
+async def test_a_tag_is_not_asked_for_an_anchor_table(extension, device):
+    add_rtls_cell_params(device)
+    device.drop_from_list = {"POS_X"}
+    await discover(extension, device)
+
+    device.read_requests.clear()
+    await extension._poll_param_refill(time.monotonic() + REFILL_INITIAL_DELAY + 1)
+
+    assert not [name for name in device.read_requests if name.startswith("UWB_AN")]
 
 
 async def test_refill_redumps_when_role_is_unknown(extension, device):
@@ -766,24 +437,21 @@ async def test_refill_redumps_when_role_is_unknown(extension, device):
 
 
 async def test_refill_repairs_legacy_tag_without_role_param(extension, device):
-    # a legacy tag (no UWB_ROLE param at all; the _cell_source_role
-    # compatibility bridge) is recognized only once its snapshot is
-    # count-complete — even a lost NON-identity param (POS_X) keeps it
-    # unrecognized, so the refill must re-dump rather than issue
+    # a legacy tag (no UWB_ROLE param at all) cannot be classified until its
+    # snapshot is count-complete — even a lost NON-identity param (POS_X)
+    # keeps it unclassified, so the refill must re-dump rather than issue
     # targeted reads for names it cannot know
     add_rtls_cell_params(device)
     device.params.pop("UWB_ROLE")
-    extension._beacon_api = StubBeaconAPI()
     device.drop_from_list = {"ORIGIN_LAT_E7", "POS_X"}
     await discover(extension, device)
-    assert extension._beacon_api.beacons == {}
+    cached = extension._protocol.devices[DEVICE_SYSID]
 
     device.drop_from_list = set()  # the retransmitted dump gets through
     await extension._poll_param_refill(time.monotonic() + REFILL_INITIAL_DELAY + 1)
-    # snapshot count-complete -> the legacy tag inference activates and
-    # the cell renders
+
     assert device.read_requests == []
-    assert "rtls::default::anchor_1" in extension._beacon_api.beacons
+    assert "ORIGIN_LAT_E7" in cached.params
     assert DEVICE_SYSID not in extension._refill
 
 
@@ -810,13 +478,6 @@ async def test_refill_paces_targeted_reads(extension, device, autojump_clock):
     assert all(gap >= REFILL_READ_SPACING for gap in gaps)
 
 
-def test_configured_addresses_allow_per_target_ports():
-    assert _configured_addresses(["192.0.2.10:3344", "192.0.2.11"], 3333) == [
-        ("192.0.2.10", 3344),
-        ("192.0.2.11", 3333),
-    ]
-
-
 # ---- inter-anchor TWR telemetry passthrough -----------------------------
 
 
@@ -841,6 +502,22 @@ async def test_inter_anchor_twr_surfaced_in_inf(extension, device, builder, hub)
     assert rows[0x0001]["distanceM"] == pytest.approx(14.0)
     assert rows[0x0002]["distanceM"] == pytest.approx(9.5)
     assert all(row["ageMs"] >= 0 for row in entry["twr"])
+
+
+async def test_a_lane_gap_is_logged_even_from_a_lost_device(extension, device, caplog):
+    """A stall longer than device_timeout ends while its board counts as lost."""
+    extension.log = logging.getLogger("test.rtls")
+    add_rtls_cell_params(device, role=3, uwb_mac=2)
+    await discover(extension, device)
+    later = time.monotonic() + 60
+    extension._expire_devices(later)
+    assert DEVICE_SYSID in extension._lost
+    await extension._process_datagram(
+        device.named_value_float("gapcomms", 7300.0, 81_000), device.address, later
+    )
+    (record,) = [r for r in caplog.records if "stalled" in r.message]
+    assert f"sysid {DEVICE_SYSID}: comms lane stalled for 7300 ms" in record.message
+    assert "uptime 81.0 s" in record.message
 
 
 async def test_twr_does_not_pollute_health_stats(extension, device):
@@ -1368,6 +1045,7 @@ async def test_sleep_rejects_malformed_requests(extension, device, builder, hub)
 
 
 async def test_ota_full_flow(extension, device, builder, hub, tmp_path):
+    device.params["UWB_ROLE"] = (bytes([1]), PARAM_TYPE_UINT8)  # a tag
     await discover(extension, device)
 
     image = tmp_path / "firmware.bin"
@@ -1388,7 +1066,13 @@ async def test_ota_full_flow(extension, device, builder, hub, tmp_path):
         extension._nursery = nursery
 
         start = make_message(
-            builder, {"type": "X-RTLS-OTA", "id": DEVICE_SYSID, "image": str(image)}
+            builder,
+            {
+                "type": "X-RTLS-OTA",
+                "id": DEVICE_SYSID,
+                "image": str(image),
+                "role": "tag",
+            },
         )
         response = await extension._handle_RTLS_OTA(start, None, hub)
 
@@ -1505,6 +1189,7 @@ async def test_ota_role_guardrail_rejects_invalid_role(
 
 
 async def test_ota_rejects_concurrent_jobs(extension, device, builder, hub, tmp_path):
+    device.params["UWB_ROLE"] = (bytes([1]), PARAM_TYPE_UINT8)  # a tag
     await discover(extension, device)
 
     image = tmp_path / "firmware.bin"
@@ -1523,13 +1208,25 @@ async def test_ota_rejects_concurrent_jobs(extension, device, builder, hub, tmp_
             extension._nursery = nursery
 
             start = make_message(
-                builder, {"type": "X-RTLS-OTA", "id": DEVICE_SYSID, "image": str(image)}
+                builder,
+                {
+                    "type": "X-RTLS-OTA",
+                    "id": DEVICE_SYSID,
+                    "image": str(image),
+                    "role": "tag",
+                },
             )
             response = await extension._handle_RTLS_OTA(start, None, hub)
             assert response.body["job"]["status"] == "running"
 
             again = make_message(
-                builder, {"type": "X-RTLS-OTA", "id": DEVICE_SYSID, "image": str(image)}
+                builder,
+                {
+                    "type": "X-RTLS-OTA",
+                    "id": DEVICE_SYSID,
+                    "image": str(image),
+                    "role": "tag",
+                },
             )
             response = await extension._handle_RTLS_OTA(again, None, hub)
             assert response.body["type"] == "ACK-NAK"
@@ -1544,6 +1241,7 @@ async def test_ota_rejects_concurrent_jobs(extension, device, builder, hub, tmp_
 
 
 async def test_ota_failure_is_reported(extension, device, builder, hub, tmp_path):
+    device.params["UWB_ROLE"] = (bytes([1]), PARAM_TYPE_UINT8)  # a tag
     await discover(extension, device)
 
     image = tmp_path / "firmware.bin"
@@ -1557,7 +1255,13 @@ async def test_ota_failure_is_reported(extension, device, builder, hub, tmp_path
     async with trio.open_nursery() as nursery:
         extension._nursery = nursery
         start = make_message(
-            builder, {"type": "X-RTLS-OTA", "id": DEVICE_SYSID, "image": str(image)}
+            builder,
+            {
+                "type": "X-RTLS-OTA",
+                "id": DEVICE_SYSID,
+                "image": str(image),
+                "role": "tag",
+            },
         )
         await extension._handle_RTLS_OTA(start, None, hub)
         with trio.fail_after(5):
@@ -1591,17 +1295,38 @@ async def test_ota_status_query_without_job(extension, device, builder, hub):
 # ---- device loss --------------------------------------------------------
 
 
-async def test_lost_device_disappears_from_inf(extension, device, builder, hub):
-    await discover(extension, device)
-    protocol = extension._protocol
-
-    # simulate the device going silent past its timeout
-    events = protocol.expire(time.monotonic() + 1000)
-    assert [event.kind for event in events] == ["lost"]
-
+async def _inf_status(extension, builder, hub):
     message = make_message(builder, {"type": "X-RTLS-INF"})
     response = await extension._handle_RTLS_INF(message, None, hub)
-    assert response.body["status"] == {}
+    return response.body["status"]
+
+
+async def test_lost_device_stays_listed_offline(extension, device, builder, hub):
+    add_rtls_cell_params(device, role=3, uwb_mac=2)
+    await discover(extension, device)
+    entry = (await _inf_status(extension, builder, hub))[str(DEVICE_SYSID)]
+    assert entry["online"] is True
+    assert entry["age"] >= 0.0
+
+    # the device goes silent past its timeout
+    events = extension._expire_devices(time.monotonic() + 1000)
+    assert [event.kind for event in events] == ["lost"]
+
+    entry = (await _inf_status(extension, builder, hub))[str(DEVICE_SYSID)]
+    assert entry["online"] is False
+    later = extension._inf_status(time.monotonic() + 1000)[str(DEVICE_SYSID)]
+    assert later["age"] >= 999.0
+    assert entry["role"] == "anchor-responder"
+    assert entry["address"] == list(DEVICE_ADDRESS)
+    # ...but nothing treats it as live
+    assert DEVICE_SYSID not in extension._protocol.devices
+
+    # it comes back as the same entry, live again
+    await discover(extension, device)
+    status = await _inf_status(extension, builder, hub)
+    assert list(status) == [str(DEVICE_SYSID)]
+    assert status[str(DEVICE_SYSID)]["online"] is True
+    assert DEVICE_SYSID not in extension._lost
 
 
 # ---- X-RTLS-INF push notifications --------------------------------------
@@ -1649,16 +1374,14 @@ async def test_inf_broadcast_on_loss(extension, device):
 
     # the device goes silent past its timeout; the protocol loop handles the
     # lost event (which only marks the list dirty -- the handler is sync) and
-    # then runs the periodic flush, which broadcasts the now-empty list
-    events = extension._protocol.expire(1000.0)
+    # then runs the periodic flush, which broadcasts the device offline
+    events = extension._expire_devices(1000.0)
     assert [event.kind for event in events] == ["lost"]
-    for event in events:
-        extension._handle_lost(event)
     await extension._flush_pending_inf(now=1000.0)
 
     broadcasts = _inf_broadcasts(extension)
     assert len(broadcasts) == 2
-    assert broadcasts[-1]["status"] == {}
+    assert broadcasts[-1]["status"][str(DEVICE_SYSID)]["online"] is False
 
 
 async def test_inf_broadcast_coalesces_bursts(extension, device, dialect):
@@ -1855,43 +1578,6 @@ async def test_inf_broadcast_on_sleeping_flip(extension, device):
     assert broadcasts[-1]["status"][str(DEVICE_SYSID)]["sleeping"] is False
 
 
-@requires_sleep_sdk
-async def test_inf_sleeping_omitted_when_latch_stale(extension, device):
-    """The sleep latch has no staleness of its own; when a device stays
-    alive past the device timeout without a heartbeat re-latching it (any
-    traffic refreshes liveness in passive mode), X-RTLS-INF must omit the
-    flag -- clients render the absence as unknown -- instead of reporting
-    the stale latched state as definite."""
-    await _feed_heartbeat(extension, device, now=0.0)
-    status = extension._inf_status(now=1.0)
-    assert status[str(DEVICE_SYSID)]["sleeping"] is False
-
-    # heartbeats go silent while other traffic keeps the device alive
-    cached = extension._protocol.devices[DEVICE_SYSID]
-    cached.last_seen = 100.0
-    status = extension._inf_status(now=100.0)
-    assert "sleeping" not in status[str(DEVICE_SYSID)]
-
-    # a fresh heartbeat restores the definite report
-    await _feed_heartbeat(extension, device, now=100.0)
-    status = extension._inf_status(now=100.5)
-    assert status[str(DEVICE_SYSID)]["sleeping"] is False
-
-
-@requires_sleep_sdk
-async def test_live_claim_reads_remembered_when_heartbeats_go_stale(extension, device):
-    _claim_flight_controller(device, 5, 1)
-    await _feed_heartbeat(extension, device, now=0.0)
-    entry = extension._inf_status(now=1.0)[str(DEVICE_SYSID)]
-    assert entry["flightController"] == {"systemId": 5, "state": "live"}
-
-    # heartbeats (and the advertisements carrying FC_STATE) go silent while
-    # other traffic keeps the device alive
-    extension._protocol.devices[DEVICE_SYSID].last_seen = 100.0
-    entry = extension._inf_status(now=100.0)[str(DEVICE_SYSID)]
-    assert entry["flightController"] == {"systemId": 5, "state": "remembered"}
-
-
 # ---- X-RTLS-STATS health telemetry --------------------------------------
 
 
@@ -2071,31 +1757,44 @@ async def test_stats_trailing_flush_delivers_latest_within_interval(extension, d
     assert len(stats_broadcasts) == 2
 
 
-async def test_lost_device_stats_pruned_from_query(extension, device, builder, hub):
+async def test_lost_device_stats_kept_stale_until_forgotten(
+    extension, device, builder, hub
+):
     await discover(extension, device)
     await _feed_stats(extension, device, FULL_STATS, now=0.0)
 
     # the snapshot is reported before the device is lost
     message = make_message(builder, {"type": "X-RTLS-STATS"})
     response = await extension._handle_RTLS_STATS(message, None, hub)
-    assert str(DEVICE_SYSID) in response.body["stats"]
+    assert "stale" not in response.body["stats"][str(DEVICE_SYSID)]
 
-    # drive the protocol loop's expiry path: the device times out, the
-    # extension handles the lost event and prunes its cached stats
-    protocol = extension._protocol
-    events = protocol.expire(time.monotonic() + 1000)
-    assert [event.kind for event in events] == ["lost"]
-    for event in events:
-        extension._handle_lost(event)
+    # drive the protocol loop's expiry path: the device times out and its
+    # last snapshot stays answerable, marked stale
+    extension._expire_devices(time.monotonic() + 1000)
+    response = await extension._handle_RTLS_STATS(message, None, hub)
+    entry = response.body["stats"][str(DEVICE_SYSID)]
+    assert entry["stale"] is True
+    assert entry["solveRateHz"] == 8.0
 
-    # the X-RTLS-STATS query no longer reports the timed-out device
-    message = make_message(builder, {"type": "X-RTLS-STATS"})
+    # ...and is pushed once, so listening clients learn it went stale
+    await extension._flush_pending_stats(now=10.0)
+    pushed = [
+        b for b in extension.app.message_hub.broadcasts if b["type"] == "X-RTLS-STATS"
+    ]
+    assert pushed[-1]["stats"][str(DEVICE_SYSID)]["stale"] is True
+
+    # forgetting the device drops the snapshot and its bookkeeping
+    assert extension.forget_device(DEVICE_SYSID) == {"forgotten": True}
     response = await extension._handle_RTLS_STATS(message, None, hub)
     assert response.body["stats"] == {}
-    # internal throttle bookkeeping was cleaned up too
-    assert DEVICE_SYSID not in extension._stats
     assert DEVICE_SYSID not in extension._last_stats_broadcast
     assert DEVICE_SYSID not in extension._last_stats_sent
+
+    # a fresh report after the device returns is no longer stale
+    await discover(extension, device)
+    await _feed_stats(extension, device, FULL_STATS, now=20.0)
+    response = await extension._handle_RTLS_STATS(message, None, hub)
+    assert "stale" not in response.body["stats"][str(DEVICE_SYSID)]
 
 
 # ---- cluster clock estimate ----
@@ -2262,7 +1961,7 @@ def test_cluster_clock_keeps_its_timebase_across_a_torn_clock_pair(monkeypatch):
 def test_cluster_clock_keeps_its_timebase_when_a_tag_resets_its_clock(
     monkeypatch, old_clks
 ):
-    """A tag whose estimator resets (geometry recalibration) sends clkh=0,
+    """A tag whose estimator resets sends clkh=0,
     clks=0 and only then clkok=0, so two snapshots pair the zeroed halves
     with the previous clkok=1. Seen on the bench as a -5849 s restart of the
     whole estimate followed by a +5849 s one."""
@@ -2322,158 +2021,65 @@ async def test_cluster_clock_forgets_a_lost_device(extension, device):
     assert DEVICE_SYSID not in clock._last_cluster_seconds
 
 
-# ---- passive presence: state advertisements ------------------------------
+# ---- periodic management stream: uptime and flight controller -----------
 #
-# Firmware with feature/state-advertisement announces itself to UDP :3343
-# every ADV_PERIOD_S: one datagram = HEARTBEAT + SYSTEM_TIME +
-# PARAM_EXT_VALUE FW_VERSION/UWB_ROLE. The extension parses it with the
-# SDK's parse_advertisement (a seam, so these tests run against the
-# pinned SDK even when it predates the module) and feeds ONLY the
-# advertiser's own validated frames — re-serialized by a fresh
-# per-datagram parser — through the same protocol seam as
-# management-channel datagrams.
-
-#: an advertisement's UDP source: the firmware sends it from a throwaway
-#: ephemeral port that never receives -- the extension must record the
-#: device at (source IP, management port) instead
-ADV_SOURCE = (DEVICE_ADDRESS[0], 49321)
+# Besides heartbeats and stats, every board's management stream carries a
+# SYSTEM_TIME (uptime) every few seconds and, on tags, unsolicited
+# PARAM_EXT_VALUE frames for FC_SYS_ID / FC_STATE, each from the board's
+# management address like any other datagram.
 
 
-def make_advertisement(device, *, uptime_ms=120_000):
-    """One state-advertisement datagram as lib/management/src/phone_home_advert.cpp
-    packs it: HEARTBEAT first, then SYSTEM_TIME (uptime) and the
-    PARAM_EXT_VALUE frames for FW_VERSION, UWB_ROLE, FC_SYS_ID and FC_STATE
-    (when present), back to back in one datagram."""
-    d = device.dialect
-    frames = [device.heartbeat()]
-    system_time = d.MAVLink_system_time_message(
+def system_time(device, uptime_ms):
+    message = device.dialect.MAVLink_system_time_message(
         time_unix_usec=0, time_boot_ms=uptime_ms
     )
-    frames.append(bytes(system_time.pack(device._mav)))
-    for name in ("FW_VERSION", "UWB_ROLE", "FC_SYS_ID", "FC_STATE"):
-        if name in device.params:
-            frames.append(device._param_value(name, list(device.params).index(name)))
-    return b"".join(frames)
+    return bytes(message.pack(device._mav))
 
 
-def stub_advertisement_parser(
-    *,
-    system_id=DEVICE_SYSID,
-    version=None,
-    kind=None,
-    uptime_ms=None,
-    sleeping=False,
-):
-    """A parse_advertisement stand-in decoupled from the (possibly
-    pre-advertisement) pinned SDK: returns an Advertisement-shaped record
-    with the caller-declared enrichment and the real parser's address
-    contract (source IP + management port, never the source port)."""
-
-    def parse(data, source_address, *, management_port=3333):
-        return SimpleNamespace(
-            system_id=system_id,
-            component_id=RTLS_COMPONENT_ID,
-            system_status=3 if sleeping else 4,
-            source_address=source_address,
-            firmware_version=version,
-            role=None,
-            uptime_ms=uptime_ms,
-            management_port=management_port,
-            address=(source_address[0], management_port),
-            sleeping=sleeping,
-            kind=kind,
-        )
-
-    return parse
+def streamed_param(device, name):
+    return device._param_value(name, list(device.params).index(name))
 
 
-try:
-    from rtlslink.advertisement import (
-        parse_advertisement as real_parse_advertisement,
-    )
-except ImportError:  # pinned SDK predates the module
-    real_parse_advertisement = None
-
-requires_advertisement_sdk = pytest.mark.skipif(
-    real_parse_advertisement is None,
-    reason="pinned rtls-link SDK predates state advertisements",
-)
-
-
-def test_presence_config_active_defaults():
-    assert _presence_config({}) == (2.0, 6.0)
-    # explicit values still win, as before
-    assert _presence_config({"heartbeat_interval": 1, "device_timeout": 4}) == (
-        1.0,
-        4.0,
-    )
-
-
-def test_presence_config_passive_defaults():
-    # 60 s hello (boards must still learn the server address; legacy
-    # boards still get probed) and 30 s timeout = 3x the 10 s
-    # advertisement period
-    assert _presence_config({"passive": True}) == (60.0, 30.0)
-
-
-def test_presence_config_passive_respects_explicit_overrides():
-    config = {"passive": True, "hello_interval": 20, "device_timeout": 45}
-    assert _presence_config(config) == (20.0, 45.0)
-    # heartbeat_interval is the ACTIVE-mode knob; passive mode uses
-    # hello_interval only
-    assert _presence_config({"passive": True, "heartbeat_interval": 1}) == (
-        60.0,
-        30.0,
-    )
-
-
-async def test_advertisement_discovers_device_and_broadcasts_inf(
+async def test_streamed_uptime_reported_and_pruned_on_loss(
     extension, device, builder, hub
 ):
-    """An advertisement alone (no active probe, no param listing) must
-    discover the device at its management address, push X-RTLS-INF, and
-    enrich the entry with the advertised version/role/uptime."""
-    set_fake_param(device, "UWB_ROLE", 1, "uint8")
-    device.respond_to_list = False  # nothing but the advertisement
-    extension._parse_advertisement = stub_advertisement_parser(
-        version="9.9.9", kind="tag", uptime_ms=120_000
+    await discover(extension, device)
+    await extension._process_datagram(
+        system_time(device, 120_000), device.address, time.monotonic()
+    )
+    message = make_message(builder, {"type": "X-RTLS-INF"})
+
+    response = await extension._handle_RTLS_INF(message, None, hub)
+    assert response.body["status"][str(DEVICE_SYSID)]["uptimeMs"] == 120_000
+
+    extension._handle_lost(ProtocolEvent("lost", DEVICE_SYSID))
+    assert DEVICE_SYSID not in extension._uptime_ms
+
+
+async def test_uptime_of_unknown_device_is_ignored(extension, device):
+    await extension._process_datagram(
+        system_time(device, 120_000), device.address, time.monotonic()
     )
 
-    await extension._process_advertisement(make_advertisement(device), ADV_SOURCE, 0.0)
-
-    # discovered at (source IP, management port), not the throwaway source
-    recorded = extension._protocol.devices[DEVICE_SYSID]
-    assert recorded.address == DEVICE_ADDRESS
-    # the discovery pushed the device list, exactly like an active discovery
-    broadcasts = _inf_broadcasts(extension)
-    assert len(broadcasts) == 1
-    assert set(broadcasts[-1]["status"]) == {str(DEVICE_SYSID)}
-
-    response = await extension._handle_RTLS_INF(
-        make_message(builder, {"type": "X-RTLS-INF"}), None, hub
-    )
-    entry = response.body["status"][str(DEVICE_SYSID)]
-    assert entry["address"] == list(DEVICE_ADDRESS)
-    # advertisement beats the param cache (the raw frames carried the
-    # param-store version "1.2.3"; the advertisement record is fresher)
-    assert entry["firmwareVersion"] == "9.9.9"
-    assert entry["role"] == "tag"
-    assert entry["uptimeMs"] == 120_000
-    assert entry["sleeping"] is False
+    assert extension._uptime_ms == {}
 
 
-async def test_sleeping_tag_advertisement_reports_its_flight_controller(
+async def test_sleeping_tag_streams_its_flight_controller(
     extension, device, builder, hub
 ):
-    """A drone asleep since before the server started is known only from its
-    advertisements; they alone must name the flight controller it carries."""
+    """A drone asleep since before the server started never answers with a
+    useful dump in time; its streamed FC params alone must name the flight
+    controller it carries."""
     set_fake_param(device, "SLEEP", 1, "uint8")
     set_fake_param(device, "FC_SYS_ID", 8, "uint8")
     set_fake_param(device, "FC_STATE", 2, "uint8")
     device.respond_to_list = False
-    extension._parse_advertisement = stub_advertisement_parser(sleeping=True)
 
-    await extension._process_advertisement(make_advertisement(device), ADV_SOURCE, 0.0)
+    await discover(extension, device)
+    for name in ("FC_SYS_ID", "FC_STATE"):
+        await extension._process_datagram(
+            streamed_param(device, name), device.address, time.monotonic()
+        )
 
     response = await extension._handle_RTLS_INF(
         make_message(builder, {"type": "X-RTLS-INF"}), None, hub
@@ -2482,6 +2088,26 @@ async def test_sleeping_tag_advertisement_reports_its_flight_controller(
     assert entry["sleeping"] is True
     assert "uav" not in entry
     assert entry["flightController"] == {"systemId": 8, "state": "remembered"}
+
+
+async def test_streamed_fc_state_updates_the_claim(extension, device, builder, hub):
+    set_fake_param(device, "FC_SYS_ID", 8, "uint8")
+    set_fake_param(device, "FC_STATE", 2, "uint8")
+    await discover(extension, device)
+    message = make_message(builder, {"type": "X-RTLS-INF"})
+
+    response = await extension._handle_RTLS_INF(message, None, hub)
+    entry = response.body["status"][str(DEVICE_SYSID)]
+    assert entry["flightController"] == {"systemId": 8, "state": "remembered"}
+
+    set_fake_param(device, "FC_STATE", 1, "uint8")
+    await extension._process_datagram(
+        streamed_param(device, "FC_STATE"), device.address, time.monotonic()
+    )
+
+    response = await extension._handle_RTLS_INF(message, None, hub)
+    entry = response.body["status"][str(DEVICE_SYSID)]
+    assert entry["flightController"] == {"systemId": 8, "state": "live"}
 
 
 async def test_flight_controller_reads_remembered_once_the_tag_sleeps(
@@ -2496,7 +2122,7 @@ async def test_flight_controller_reads_remembered_once_the_tag_sleeps(
     entry = response.body["status"][str(DEVICE_SYSID)]
     assert entry["flightController"] == {"systemId": 8, "state": "live"}
 
-    # the cached FC_STATE still says live until the next advertisement
+    # the cached FC_STATE still says live until the next streamed one
     set_fake_param(device, "SLEEP", 1, "uint8")
     await extension._process_datagram(
         device.heartbeat(), device.address, time.monotonic()
@@ -2518,263 +2144,9 @@ async def test_tag_without_flight_controller_identity_omits_it(
     assert "flightController" not in response.body["status"][str(DEVICE_SYSID)]
 
 
-async def test_advertisement_refreshes_known_device(extension, device):
-    """For an already known device an advertisement is a liveness refresh
-    (a heartbeat), not a rediscovery: last_seen moves, no INF push."""
-    await _feed_heartbeat(extension, device, now=0.0)
-    assert len(_inf_broadcasts(extension)) == 1
-    extension._parse_advertisement = stub_advertisement_parser()
-
-    await extension._process_advertisement(
-        make_advertisement(device), ADV_SOURCE, 100.0
-    )
-
-    assert extension._protocol.devices[DEVICE_SYSID].last_seen == 100.0
-    assert extension._protocol.expire(105.0) == []  # 5 s < 6 s timeout
-    assert len(_inf_broadcasts(extension)) == 1  # no gained/lost transition
-
-
-async def test_advertisement_without_enrichment_keeps_param_path(
-    extension, device, builder, hub
-):
-    """Old advertisement firmware (heartbeat-only datagram) yields a record
-    with None enrichment: no uptime is invented and the firmware version
-    still comes from the param path."""
-    extension._parse_advertisement = stub_advertisement_parser()  # all None
-
-    await extension._process_advertisement(device.heartbeat(), ADV_SOURCE, 0.0)
-    # discovery auto-fetched the param list through the fake transport
-    response = await extension._handle_RTLS_INF(
-        make_message(builder, {"type": "X-RTLS-INF"}), None, hub
-    )
-    entry = response.body["status"][str(DEVICE_SYSID)]
-    assert entry["firmwareVersion"] == "1.2.3"  # param path intact
-    assert "uptimeMs" not in entry
-    assert "role" not in entry
-
-
-async def test_advertisement_piggybacked_frames_are_dropped(extension, device, dialect):
-    """A single valid heartbeat must not smuggle extra frames into the
-    protocol: piggybacked HEARTBEAT/PARAM_EXT_VALUE frames for OTHER
-    system ids (and non-advertisement message types) are stripped before
-    the datagram content reaches the shared protocol core."""
-    device.respond_to_list = False
-    intruder = FakeDevice(dialect, system_id=99)
-    # sysid 99 is already legitimately known via the management channel
-    await extension._process_datagram(intruder.heartbeat(), intruder.address, 0.0)
-    victim = extension._protocol.devices[99]
-    assert victim.last_seen == 0.0
-    baseline_params = dict(victim.params)
-
-    extension._parse_advertisement = stub_advertisement_parser()
-    datagram = (
-        make_advertisement(device)
-        + intruder.heartbeat()  # spoofed liveness for sysid 99
-        + intruder._param_value("FW_VERSION", 3)  # spoofed param for sysid 99
-        + device.named_value_float("rate", 8.0)  # wrong type, even if own sysid
-    )
-    await extension._process_advertisement(datagram, ADV_SOURCE, 50.0)
-
-    # the advertiser itself went through the normal machinery...
-    assert extension._protocol.devices[DEVICE_SYSID].last_seen == 50.0
-    # ...but the piggybacked frames changed nothing for sysid 99
-    assert victim.last_seen == 0.0
-    assert victim.params == baseline_params
-    # and the smuggled stats frame never became a stats event
-    assert extension._stats == {}
-
-
-async def test_advertisement_truncated_tail_does_not_poison_protocol_parser(
-    extension, device, dialect
-):
-    """The protocol core's MAVLink parser is stateful across datagrams: raw
-    advertisement bytes ending in a truncated frame would leave it
-    mid-frame and eat the first frame of the NEXT management datagram.
-    The sanitizing re-serialization must isolate it."""
-    device.respond_to_list = False
-    extension._parse_advertisement = stub_advertisement_parser()
-
-    truncated = make_advertisement(device) + device.heartbeat()[:-3]
-    await extension._process_advertisement(truncated, ADV_SOURCE, 0.0)
-    assert DEVICE_SYSID in extension._protocol.devices
-
-    # the very next management-channel datagram must still parse whole
-    second = FakeDevice(dialect, system_id=DEVICE_SYSID + 1)
-    await extension._process_datagram(second.heartbeat(), second.address, 1.0)
-    assert DEVICE_SYSID + 1 in extension._protocol.devices
-
-
-async def test_advertisement_enrichment_pruned_on_loss(extension, device):
-    extension._parse_advertisement = stub_advertisement_parser(
-        version="9.9.9", uptime_ms=1000
-    )
-    await extension._process_advertisement(make_advertisement(device), ADV_SOURCE, 0.0)
-    assert DEVICE_SYSID in extension._adv
-
-    for event in extension._protocol.expire(1000.0):
-        extension._handle_lost(event)
-    assert DEVICE_SYSID not in extension._adv
-
-
-async def test_advertisement_garbage_is_ignored(extension, device):
-    # a non-advertisement datagram parses to None -> dropped
-    extension._parse_advertisement = lambda data, addr, management_port=3333: None
-    await extension._process_advertisement(b"not mavlink", ADV_SOURCE, 0.0)
-    assert extension._protocol.devices == {}
-    assert _inf_broadcasts(extension) == []
-
-    # a parser blowing up on hostile input must not kill the listener path
-    def exploding(data, addr, *, management_port=3333):
-        raise ValueError("boom")
-
-    extension._parse_advertisement = exploding
-    await extension._process_advertisement(b"\xfd\x00garbage", ADV_SOURCE, 0.0)
-    assert extension._protocol.devices == {}
-
-
-async def test_advertisement_noop_without_parser(extension, device):
-    """With the listener disabled (pre-advertisement SDK) the datagram
-    path is inert; nothing else in the extension is affected."""
-    assert extension._parse_advertisement is None
-    await extension._process_advertisement(make_advertisement(device), ADV_SOURCE, 0.0)
-    assert extension._protocol.devices == {}
-
-
-def test_load_advertisement_parser_degrades_without_sdk(monkeypatch):
-    """Requirement: an old pinned SDK (no rtlslink.advertisement) logs ONE
-    warning and disables the listener instead of breaking the extension."""
-    monkeypatch.setitem(sys.modules, "rtlslink.advertisement", None)
-    warnings = []
-    log = SimpleNamespace(
-        warning=lambda message, *args, **kwargs: warnings.append(message)
-    )
-
-    assert _load_advertisement_parser(log) is None
-
-    assert len(warnings) == 1
-    assert "advertisement" in warnings[0]
-    # a logger-less caller (unit harness) must not crash either
-    assert _load_advertisement_parser(None) is None
-
-
-@requires_advertisement_sdk
-async def test_advertisement_full_path_with_real_parser(
-    extension, device, builder, hub
-):
-    """End to end against the real SDK parser (runs once the rtls-link pin
-    ships rtlslink.advertisement; skipped on older pins): a firmware-shaped
-    advertisement datagram discovers + enriches the device."""
-    set_fake_param(device, "UWB_ROLE", 1, "uint8")
-    device.respond_to_list = False
-    extension._parse_advertisement = real_parse_advertisement
-
-    await extension._process_advertisement(
-        make_advertisement(device, uptime_ms=45_000), ADV_SOURCE, 0.0
-    )
-
-    response = await extension._handle_RTLS_INF(
-        make_message(builder, {"type": "X-RTLS-INF"}), None, hub
-    )
-    entry = response.body["status"][str(DEVICE_SYSID)]
-    assert entry["address"] == list(DEVICE_ADDRESS)
-    assert entry["firmwareVersion"] == "1.2.3"
-    assert entry["role"] == "tag"
-    assert entry["uptimeMs"] == 45_000
-
-
-# ---- passive presence: liveness across the slow hello --------------------
-
-
-def _passive_extension(extension, dialect, device):
-    """Reconfigure the fixture extension the way run() does for
-    passive mode: 60 s hello, 30 s timeout, passive keepalive."""
-    extension._passive = True
-    extension._protocol = RtlsProtocol(
-        dialect,
-        targets=[device.address],
-        heartbeat_interval=60.0,
-        device_timeout=30.0,
-    )
-    return extension
-
-
-async def test_passive_any_datagram_refreshes_liveness(extension, dialect, device):
-    """In passive mode ANY inbound datagram from a known device's address
-    counts as proof of life -- the pinned protocol core refreshes
-    last_seen on heartbeats only, so without this a board whose
-    heartbeats are lost to a contended AP would flap between the 60 s
-    hellos. Attribution is by source address, not by protocol events:
-    real firmware datagrams exist that yield no event at all (the pn/pe/pd
-    position stats and SYSTEM_TIME are dropped by the pinned SDK)."""
-    _passive_extension(extension, dialect, device)
-    # the fake transport answers the discovery param listing on the REAL
-    # clock, which would itself refresh last_seen under passive keepalive
-    # and defeat the controlled timeline below
-    device.respond_to_list = False
-    await _feed_heartbeat(extension, device, now=0.0)
-
-    # a lone stats datagram (no heartbeat) 25 s in refreshes liveness
-    await extension._process_datagram(
-        device.named_value_float("rate", 8.0), device.address, 25.0
-    )
-    assert extension._protocol.devices[DEVICE_SYSID].last_seen == 25.0
-
-    # so does a datagram the SDK emits NO event for (a position stat)
-    await extension._process_datagram(
-        device.named_value_float("pn", 1.25), device.address, 28.0
-    )
-    assert extension._protocol.devices[DEVICE_SYSID].last_seen == 28.0
-    assert extension._protocol.expire(31.0) == []
-
-    # but not the same sysid's frames from a FOREIGN source IP: the
-    # refresh is guarded by the known address, and an actual move is
-    # left to the heartbeat seam (which migrates the recorded address)
-    await extension._process_datagram(
-        device.named_value_float("pn", 1.25), ("192.168.4.250", 3333), 30.0
-    )
-    assert extension._protocol.devices[DEVICE_SYSID].last_seen == 28.0
-
-    # total silence past the timeout still expires the device
-    assert [e.kind for e in extension._protocol.expire(59.0)] == ["lost"]
-
-
-async def test_passive_refresh_not_fooled_by_dhcp_address_reuse(
-    extension, dialect, device
-):
-    """Bench DHCP reassigns IPs across power cycles. When device A's IP is
-    reused by device B, B's traffic must refresh B ONLY: liveness is
-    attributed by the MAVLink header system id (with the source IP as a
-    guard), never by source address — an address-keyed refresh would
-    keep ghost A alive forever on B's datagrams."""
-    _passive_extension(extension, dialect, device)
-    device.respond_to_list = False
-    await _feed_heartbeat(extension, device, now=0.0)  # A = sysid 42 at IP X
-
-    # power cycle: the SAME IP now belongs to sysid 43
-    successor = FakeDevice(dialect, system_id=DEVICE_SYSID + 1)
-    await extension._process_datagram(successor.heartbeat(), DEVICE_ADDRESS, 5.0)
-    assert DEVICE_SYSID + 1 in extension._protocol.devices
-
-    # B keeps chattering from the reused address, including datagrams
-    # that yield no protocol event (position stats)
-    for now in (10.0, 20.0, 28.0):
-        await extension._process_datagram(
-            successor.named_value_float("pn", 1.0), DEVICE_ADDRESS, now
-        )
-
-    assert extension._protocol.devices[DEVICE_SYSID + 1].last_seen == 28.0
-    # ghost A was never refreshed by its successor's traffic...
-    assert extension._protocol.devices[DEVICE_SYSID].last_seen == 0.0
-    # ...so it expires on schedule while B stays alive
-    events = extension._protocol.expire(31.0)
-    assert [(e.kind, e.system_id) for e in events] == [("lost", DEVICE_SYSID)]
-    assert DEVICE_SYSID + 1 in extension._protocol.devices
-
-
-async def test_active_mode_stats_do_not_refresh_liveness(extension, device):
-    """The pinned-protocol truth this feature is built around: only
-    HEARTBEATs refresh last_seen in RtlsProtocol.feed; stats/param traffic
-    does not. Active mode keeps that behavior byte for byte."""
+async def test_stats_do_not_refresh_liveness(extension, device):
+    """Only HEARTBEATs refresh last_seen in RtlsProtocol.feed; stats/param
+    traffic does not."""
     await _feed_heartbeat(extension, device, now=0.0)
     await extension._process_datagram(
         device.named_value_float("rate", 8.0), device.address, 5.0
@@ -2785,23 +2157,7 @@ async def test_active_mode_stats_do_not_refresh_liveness(extension, device):
     assert [e.kind for e in extension._protocol.expire(6.5)] == ["lost"]
 
 
-async def test_passive_legacy_board_kept_alive_by_own_heartbeats(
-    extension, dialect, device
-):
-    """A LEGACY board (no advertisement firmware) does not flap in passive
-    mode: once it learns the server address (any hello), its firmware
-    HeartbeatService streams 1 Hz heartbeats to that peer unconditionally,
-    and heartbeats refresh last_seen even in the pinned protocol. Fed here
-    every 10 s (sparser than reality) across two hello periods."""
-    _passive_extension(extension, dialect, device)
-    device.respond_to_list = False  # keep the timeline heartbeat-only
-    for now in range(0, 130, 10):
-        await _feed_heartbeat(extension, device, now=float(now))
-        assert extension._protocol.expire(float(now) + 9.0) == []
-    assert DEVICE_SYSID in extension._protocol.devices
-
-
-# ---- passive presence: run() wiring ---------------------------------------
+# ---- run() wiring ---------------------------------------------------------
 
 
 class RunStubHub(StubMessageHub):
@@ -2818,90 +2174,47 @@ class RunStubApp:
         return StubBeaconAPI()
 
 
-async def test_run_applies_passive_presence_config():
-    """run() must translate passive:true into the slow hello + 30 s
-    timeout on the protocol, and advertisement_port:0 must disable the
-    listener socket."""
+def _free_udp_port() -> int:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("0.0.0.0", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
+async def test_run_binds_the_management_socket_to_listen_port():
+    """Board streams and replies to the server's own requests arrive on the
+    one socket bound to listen_port."""
+    port = _free_udp_port()
     ext = RtlsExtension()
     ext.app = app = RunStubApp()
-    config = {
-        "passive": True,
-        "advertisement_port": 0,
-        "broadcast": [],
-        "devices": [],
-    }
 
     async with trio.open_nursery() as nursery:
-        nursery.start_soon(ext.run, app, config, logging.getLogger("test-rtls"))
+        nursery.start_soon(
+            ext.run, app, {"listen_port": port}, logging.getLogger("test-rtls")
+        )
         with trio.fail_after(5):
             while ext._protocol is None:
                 await trio.sleep(0.01)
-        assert ext._passive is True
-        assert ext._protocol._heartbeat_interval == 60.0
-        assert ext._protocol._device_timeout == 30.0
-        assert ext._adv_sock is None
+        assert ext._sock.getsockname()[1] == port
         nursery.cancel_scope.cancel()
 
 
-async def test_run_degrades_gracefully_without_advertisement_sdk(monkeypatch):
-    """With an old pinned SDK, run() warns once, skips the listener (and
-    its socket bind) and keeps the whole extension operational."""
-    monkeypatch.setitem(sys.modules, "rtlslink.advertisement", None)
-    ext = RtlsExtension()
-    ext.app = app = RunStubApp()
-    warnings = []
-    log = SimpleNamespace(
-        info=lambda *args, **kwargs: None,
-        warning=lambda message, *args, **kwargs: warnings.append(message),
-    )
-
-    async with trio.open_nursery() as nursery:
-        nursery.start_soon(ext.run, app, {"broadcast": [], "devices": []}, log)
-        with trio.fail_after(5):
-            while ext._protocol is None:
-                await trio.sleep(0.01)
-        assert ext._parse_advertisement is None
-        assert ext._adv_sock is None
-        assert len(warnings) == 1
-        assert "advertisement" in warnings[0]
-        nursery.cancel_scope.cancel()
-
-
-async def test_run_disables_listener_on_bind_collision():
-    """The listener binds WITHOUT SO_REUSEADDR: a port collision must fail
-    loudly (EADDRINUSE -> one warning, listener disabled) instead of two
-    reuse-enabled sockets silently splitting unicast delivery."""
+async def test_run_fails_loudly_when_listen_port_is_taken():
+    """No SO_REUSEADDR: a second process on the port must stop the
+    extension instead of silently splitting the boards' streams."""
     blocker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    blocker.bind(("0.0.0.0", 0))  # a REAL socket already owns the port
+    blocker.bind(("0.0.0.0", 0))
     port = blocker.getsockname()[1]
-
     ext = RtlsExtension()
     ext.app = app = RunStubApp()
-    # pretend the SDK ships the parser so run() reaches the bind
-    ext._parse_advertisement = stub_advertisement_parser()
-    warnings = []
-    log = SimpleNamespace(
-        info=lambda *args, **kwargs: None,
-        warning=lambda message, *args, **kwargs: warnings.append(message),
-    )
 
     try:
-        async with trio.open_nursery() as nursery:
-            nursery.start_soon(
-                ext.run,
-                app,
-                {"advertisement_port": port, "broadcast": [], "devices": []},
-                log,
-            )
-            with trio.fail_after(5):
-                while not warnings:
-                    await trio.sleep(0.01)
-            assert ext._adv_sock is None
-            assert len(warnings) == 1
-            assert str(port) in warnings[0]
-            nursery.cancel_scope.cancel()
+        with pytest.raises(RuntimeError, match=str(port)):
+            await ext.run(app, {"listen_port": port}, logging.getLogger("test-rtls"))
     finally:
         blocker.close()
+    assert ext._protocol is None
 
 
 def test_cell_id_from_params_reads_firmware_label():
@@ -3221,29 +2534,6 @@ async def test_pos_from_unknown_sysid_is_ignored(extension, device):
     assert not extension._pos_wire
 
 
-async def test_inf_site_anchor_list_carries_ned(extension, device, builder, hub):
-    # the debug position view plots anchors in the same NED frame as the
-    # X-RTLS-POS estimates, so the anchors list carries the native
-    # cell-frame coordinates beside the derived GPS position
-    add_rtls_cell_params(device)  # tag, role=1
-    await discover(extension, device)
-
-    message = make_message(builder, {"type": "X-RTLS-INF"})
-    response = await extension._handle_RTLS_INF(message, None, hub)
-
-    anchors = {a["id"]: a for a in response.body["anchors"]}
-    assert anchors["rtls::default::anchor_0"]["ned"] == {
-        "north": -10.0,
-        "east": -10.0,
-        "down": 0.0,
-    }
-    assert anchors["rtls::default::anchor_1"]["ned"] == {
-        "north": 10.0,
-        "east": 10.0,
-        "down": -4.8,
-    }
-
-
 # ---- multi-device helpers ----------------------------------------------
 
 
@@ -3282,19 +2572,6 @@ def test_configured_devices_accepts_smp_port_entries():
     assert smp_ports == {("127.0.0.1", 3433): 1437}
 
 
-async def test_cell_id_change_rehomes_the_source(extension, device):
-    add_rtls_cell_params(device)
-    set_fake_param(device, "CELL_ID", "a", "custom")
-    await discover(extension, device)
-    assert extension._anchor_cell_sources == {"a": DEVICE_SYSID}
-
-    await extension.set_param(DEVICE_SYSID, "CELL_ID", "b")
-
-    # the old cell id must not keep pointing at the re-homed device
-    # (it would render a phantom cell with the new cell's geometry)
-    assert extension._anchor_cell_sources == {"b": DEVICE_SYSID}
-
-
 async def test_param_write_locks_are_pruned(extension, device, autojump_clock):
     await discover(extension, device)
 
@@ -3307,15 +2584,14 @@ async def test_param_write_locks_are_pruned(extension, device, autojump_clock):
     assert extension._param_write_locks == {}
 
 
-async def test_refill_repairs_geometry_consistency_params(extension, device):
-    # a dump-loss hole in an OPTIONAL geometry param (POS_YAW_DEG, CELL_ID,
-    # a bias) kept X-RTLS-GEO reporting the tag 'incomplete' forever: the
-    # knowability gate refuses to trust the omission and the refill never
-    # repaired non-identity holes. These params are identity now.
+async def test_refill_repairs_frame_params(extension, device):
+    # a dump-loss hole in an OPTIONAL frame param (POS_YAW_DEG, CELL_ID)
+    # would keep the Verify frame rule waiting for it forever: the refill
+    # repairs these too
     add_rtls_cell_params(device)
     set_fake_param(device, "POS_YAW_DEG", 30.0, "real32")
     set_fake_param(device, "CELL_ID", "default", "custom")
-    device.drop_from_list = {"POS_YAW_DEG", "UWB_AN1_BIAS_M"}
+    device.drop_from_list = {"POS_YAW_DEG"}
     await discover(extension, device)
     cached = extension._protocol.devices[DEVICE_SYSID]
     assert "POS_YAW_DEG" not in cached.params
@@ -3323,41 +2599,9 @@ async def test_refill_repairs_geometry_consistency_params(extension, device):
     device.read_requests.clear()
     await extension._poll_param_refill(time.monotonic() + REFILL_INITIAL_DELAY + 1)
 
-    assert sorted(device.read_requests) == ["POS_YAW_DEG", "UWB_AN1_BIAS_M"]
+    assert device.read_requests == ["POS_YAW_DEG"]
     assert "POS_YAW_DEG" in cached.params
-    assert "UWB_AN1_BIAS_M" in cached.params
     assert DEVICE_SYSID not in extension._refill
-
-
-def add_stub_tag(extension, system_id, *, yaw=None, cell="default", an1_x=10.0):
-    """Cache-only tag with a full, count-complete geometry registry."""
-    tag = SimpleNamespace(
-        system_id=system_id,
-        address=("192.168.4.%d" % (system_id % 250), 3333),
-        last_seen=time.monotonic(),
-        params={},
-        param_types={},
-        param_count=None,
-    )
-    entries = [
-        ("UWB_ROLE", 1, "uint8"),
-        ("ORIGIN_LAT_E7", 413900000, "int32"),
-        ("ORIGIN_LON_E7", 21500000, "int32"),
-        ("ORIGIN_ALT_MM", 10000, "int32"),
-        ("CELL_ID", cell, "custom"),
-        ("UWB_AN_COUNT", 1, "uint8"),
-        ("UWB_AN0_X", an1_x, "real32"),
-        ("UWB_AN0_Y", -10.0, "real32"),
-        ("UWB_AN0_Z", 0.0, "real32"),
-        ("UWB_AN0_MAC", 1, "uint16"),
-    ]
-    if yaw is not None:
-        entries.append(("POS_YAW_DEG", yaw, "real32"))
-    for name, value, type_name in entries:
-        set_cached_param(tag, name, value, type_name)
-    tag.param_count = len(tag.params)
-    extension._protocol.devices[system_id] = tag
-    return tag
 
 
 class StubUAV:
@@ -3368,10 +2612,6 @@ class StubUAV:
         if name not in self._params:
             raise KeyError(name)
         return self._params[name]
-
-
-#: one bench cell as the tags fit it (AN0-AN1 .. AN0-AN7), metres
-FLEET_DISTANCES = (8.587, 9.224, 12.528, 3.975, 9.435, 9.979, 13.233)
 
 
 def wire_verify_fleet(extension, device, dialect, *, drone_params=None):
@@ -3391,19 +2631,31 @@ def wire_verify_fleet(extension, device, dialect, *, drone_params=None):
         ids_by_type=lambda _type: list(uavs)
     )
     extension._uav_map = {DEVICE_SYSID: "05", DEVICE_SYSID + 1: "06"}
+    for anchor in VERIFY_ANCHORS:
+        add_anchor_device(
+            extension, anchor, role=2 if anchor == 200 else 3, uwb_mac=anchor
+        )
+        extension._stats[anchor] = {
+            "id": anchor,
+            "cellConfig": SESSION_CODE,
+            "txGain": 47,
+            "surveyId": SURVEY_ID,
+            **({} if anchor == 200 else {"rangeDeviationM": 0.01}),
+        }
+        extension._stats_at[anchor] = time.monotonic()
     for sysid in (DEVICE_SYSID, DEVICE_SYSID + 1):
         extension._stats[sysid] = {
             "id": sysid,
+            "cellConfig": SESSION_CODE,
             "solveRateHz": 12.5,
             "solvePct": 97.0,
             "fixAgeMs": 80,
             "clockPpm": 1.2,
             "anchorMask": 0b1111,
             "clockSyncOk": True,
-            "geometryState": 3,
-            "geometryResidualM": -0.02,
-            "geometryDriftM": 0.001,
-            "geometryDistancesM": list(FLEET_DISTANCES),
+            "surveyId": SURVEY_ID,
+            "anchorsUsed": len(VERIFY_ANCHORS),
+            "anchorsExcluded": 0,
         }
         extension._stats_at[sysid] = time.monotonic()
     return second
@@ -3444,11 +2696,14 @@ async def test_verify_passes_on_a_healthy_fleet(
     assert body["passed"] is True, body["rules"]
     statuses = {rule["id"]: rule["status"] for rule in body["rules"]}
     assert statuses == {
-        "geometry": "pass",
+        "survey": "pass",
+        "frame": "pass",
+        "anchors": "pass",
         "firmware": "pass",
         "pairing": "pass",
         "yaw-source": "pass",
         "uwb": "pass",
+        "cell": "pass",
         "params": "skipped",
     }
 
@@ -3490,8 +2745,8 @@ async def test_verify_flags_missing_stats(extension, device, dialect, builder, h
     body = response.body
     assert body["passed"] is False
     by_id = {rule["id"]: rule for rule in body["rules"]}
-    assert by_id["geometry"]["status"] == "fail"
-    assert "no geometry telemetry" in by_id["geometry"]["detail"]
+    assert by_id["survey"]["status"] == "fail"
+    assert f"tag {DEVICE_SYSID + 1}: no survey telemetry" in by_id["survey"]["detail"]
     assert by_id["uwb"]["status"] == "fail"
     assert "no telemetry" in by_id["uwb"]["detail"]
 
@@ -3585,553 +2840,864 @@ async def test_verify_vc_yaw_is_a_wrapped_angle(
     assert rule["status"] == "pass", rule
 
 
-async def test_verify_flags_a_deviating_fit(extension, device, dialect, builder, hub):
-    second = wire_verify_fleet(extension, device, dialect)
-    await discover(extension, device)
-    await extension._process_datagram(
-        second.heartbeat(), second.address, time.monotonic()
-    )
-    cache_frame(extension, DEVICE_SYSID, DEVICE_SYSID + 1)
-    drifted = list(FLEET_DISTANCES)
-    drifted[0] += 0.05  # AN1's tripod moved 5 cm for this tag only
-    extension._stats[DEVICE_SYSID + 1]["geometryDistancesM"] = drifted
-
-    response = await verify_message(extension, builder, hub)
-
-    body = response.body
-    assert body["passed"] is False
-    rule = next(r for r in body["rules"] if r["id"] == "geometry")
-    assert rule["status"] == "fail"
-    assert "AN0-AN1" in rule["detail"]
-    assert body["geometry"]["consistent"] is False
-
-
-# ---- X-RTLS-GEOM fleet geometry agreement --------------------------------
-
-
-GEOM_STATS = {
-    **FULL_STATS,
-    "geom": 3.0,
-    "gfail": 0.0,
-    "gres": -0.075,
-    "gdrift": 0.002,
-    **{f"gd{i + 1}": d for i, d in enumerate(FLEET_DISTANCES)},
-}
-
-
-def cache_frame(extension, *sysids, lat=413900000, yaw=90.0, macs=None):
-    """Caches the coordinate-frame params (origin, show yaw, slot MACs) on
-    live protocol devices, as the identity refill would after discovery."""
+def cache_frame(extension, *sysids, lat=413900000, yaw=90.0):
+    """Caches the coordinate-frame params (origin, show yaw) on live
+    protocol devices, as the identity refill would after discovery."""
     for sysid in sysids:
         cached = extension._protocol.devices[sysid]
         set_cached_param(cached, "ORIGIN_LAT_E7", lat, "int32")
         set_cached_param(cached, "ORIGIN_LON_E7", 21500000, "int32")
         set_cached_param(cached, "ORIGIN_ALT_MM", 10000, "int32")
         set_cached_param(cached, "POS_YAW_DEG", yaw, "real32")
-        set_cached_param(cached, "UWB_AN_COUNT", 8, "uint8")
-        for slot in range(8):
-            set_cached_param(
-                cached, f"UWB_AN{slot}_MAC", (macs or {}).get(slot, slot + 1), "uint16"
-            )
-            set_cached_param(cached, f"UWB_AN{slot}_BIAS_M", 0.0, "real32")
 
 
-async def geom_message(extension, builder, hub, body=None):
-    message = make_message(builder, {"type": "X-RTLS-GEOM", **(body or {})})
-    return await extension._handle_RTLS_GEOM(message, None, hub)
-
-
-async def test_stats_carry_the_fitted_geometry(extension, device, builder, hub):
-    await discover(extension, device)
-    await _feed_stats(extension, device, GEOM_STATS, now=0.0)
-
-    message = make_message(builder, {"type": "X-RTLS-STATS"})
-    response = await extension._handle_RTLS_STATS(message, None, hub)
-
-    entry = response.body["stats"][str(DEVICE_SYSID)]
-    assert entry["geometryState"] == 3
-    assert entry["geometryReason"] == 0
-    assert entry["geometryResidualM"] == -0.075
-    assert entry["geometryDriftM"] == 0.002
-    assert entry["geometryDistancesM"] == list(FLEET_DISTANCES)
-
-
-def test_stats_json_without_geometry_omits_the_fields():
-    body = _stats_json(7, dict(FULL_STATS))
-    assert "geometryState" not in body
-    assert "geometryDistancesM" not in body
-    # non-finite values are dropped rather than forwarded
+def test_stats_json_carries_link_quality_and_wifi():
     body = _stats_json(
         7,
         {
             **FULL_STATS,
-            "geom": float("nan"),
-            "gres": float("nan"),
-            "gdrift": float("inf"),
-            "gd1": float("nan"),
-            "gd2": 9.0,
+            "urssi": -81.53,
+            "nlosmask": 4.0,
+            "outmask": 32.0,
+            "rmse": 0.04213,
+            "rssi": -61.0,
+            "wdisc": 2.0,
         },
     )
-    assert "geometryState" not in body
-    assert "geometryResidualM" not in body
-    assert "geometryDriftM" not in body
-    assert body["geometryDistancesM"][:2] == [None, 9.0]
-    # a four-anchor cell reports only the bottom plane
-    body = _stats_json(
-        7, {**FULL_STATS, "geom": 3.0, "gd1": 8.0, "gd2": 9.0, "gd3": 12.0}
+    assert body["uwbRssiDbm"] == -81.5
+    assert body["nlosMask"] == 4
+    assert body["outvotedMask"] == 32
+    assert body["residualRmsM"] == 0.0421
+    assert body["wifiRssiDbm"] == -61
+    assert body["wifiDisconnects"] == 2
+
+
+def test_stats_json_link_quality_sentinels_are_null():
+    # urssi 0: no row carried a reading; rmse -1: no solve in the interval
+    body = _stats_json(7, {**FULL_STATS, "urssi": 0.0, "rmse": -1.0})
+    assert body["uwbRssiDbm"] is None
+    assert body["residualRmsM"] is None
+
+
+def test_stats_json_without_link_quality_omits_the_fields():
+    body = _stats_json(7, dict(FULL_STATS))
+    for key in (
+        "uwbRssiDbm",
+        "nlosMask",
+        "outvotedMask",
+        "residualRmsM",
+        "wifiRssiDbm",
+        "wifiDisconnects",
+    ):
+        assert key not in body
+
+
+async def test_stats_carry_the_paired_drones_imu_temperatures(
+    extension, device, builder, hub
+):
+    _claim_flight_controller(device, 5, 1)
+    await discover(extension, device)
+    _set_uav_ids(extension, {5: "05"})
+    extension._refresh_uav_map()
+    temperatures = {"05": [41.5, None]}
+    extension._mavlink_api = SimpleNamespace(
+        loaded=True, get_imu_temperatures=lambda uav_id: temperatures.get(uav_id, [])
     )
-    assert body["geometryDistancesM"] == [8.0, 9.0, 12.0, None, None, None, None]
+
+    await _feed_stats(extension, device, FULL_STATS, now=0.0)
+    message = make_message(builder, {"type": "X-RTLS-STATS"})
+    response = await extension._handle_RTLS_STATS(message, None, hub)
+    assert response.body["stats"][str(DEVICE_SYSID)]["imuTemperaturesC"] == [
+        41.5,
+        None,
+    ]
+
+    # no reading from the drone: the field is left out, not an empty list
+    temperatures.clear()
+    await _feed_stats(extension, device, FULL_STATS, now=1.0)
+    response = await extension._handle_RTLS_STATS(message, None, hub)
+    assert "imuTemperaturesC" not in response.body["stats"][str(DEVICE_SYSID)]
 
 
-async def test_geom_agreeing_fleet(extension, device, dialect, builder, hub):
-    add_rtls_cell_params(device)
-    second = make_second_tag(dialect)
-    wire_devices(extension, device, second)
+async def test_stats_without_a_paired_drone_omit_imu_temperatures(
+    extension, device, builder, hub
+):
+    await discover(extension, device)
+    extension._mavlink_api = SimpleNamespace(
+        loaded=True, get_imu_temperatures=lambda uav_id: [40.0]
+    )
+
+    await _feed_stats(extension, device, FULL_STATS, now=0.0)
+    message = make_message(builder, {"type": "X-RTLS-STATS"})
+    response = await extension._handle_RTLS_STATS(message, None, hub)
+    assert "imuTemperaturesC" not in response.body["stats"][str(DEVICE_SYSID)]
+
+
+@pytest.mark.parametrize(
+    "code,phrase",
+    [
+        (2, "fewer than 64 distance samples"),
+        (5, "does not mirror the bottom one"),
+    ],
+)
+# ---- anchors rendered from the tag's own fit ----------------------------
+
+
+# ---- one health report per datagram ---------------------------------------
+
+
+def _bundle(device, values):
+    """A whole health report in one datagram, as the firmware sends it."""
+    return b"".join(device.named_value_float(n, v) for n, v in values.items())
+
+
+BUNDLED_REPORT = {**FULL_STATS, "urssi": -81.5, "rmse": 0.025}
+
+
+async def test_a_lane_gap_reaches_the_watchers_and_changes_no_stats(extension, device):
     await discover(extension, device)
     await extension._process_datagram(
-        second.heartbeat(), second.address, time.monotonic()
+        _bundle(device, BUNDLED_REPORT), device.address, time.monotonic()
     )
-    cache_frame(extension, DEVICE_SYSID, DEVICE_SYSID + 1)
-    await _feed_stats(extension, device, GEOM_STATS, now=time.monotonic())
-    # the second tag fitted the same cell 3 mm off on one distance
-    await _feed_stats(
-        extension,
-        second,
-        {**GEOM_STATS, "gd4": FLEET_DISTANCES[3] + 0.003},
-        now=time.monotonic(),
-    )
+    before = dict(extension._stats[DEVICE_SYSID])
 
-    response = await geom_message(extension, builder, hub)
-
-    body = response.body
-    assert body["type"] == "X-RTLS-GEOM"
-    assert body["consistent"] is True
-    # the reference is the lower median: a value some tag really reported
-    assert body["reference"][3] == pytest.approx(FLEET_DISTANCES[3], abs=1e-4)
-    for sysid in (DEVICE_SYSID, DEVICE_SYSID + 1):
-        entry = body["devices"][str(sysid)]
-        assert entry["status"] == "agree"
-        assert entry["stateName"] == "calibrated"
-        assert entry["maxDeviationM"] <= 0.0031
-        assert entry["residualM"] == -0.075
-
-
-async def test_geom_flags_a_deviating_tag_and_names_the_distance(
-    extension, device, dialect, builder, hub
-):
-    add_rtls_cell_params(device)
-    second = make_second_tag(dialect)
-    wire_devices(extension, device, second)
-    await discover(extension, device)
-    await extension._process_datagram(
-        second.heartbeat(), second.address, time.monotonic()
-    )
-    cache_frame(extension, DEVICE_SYSID, DEVICE_SYSID + 1)
-    await _feed_stats(extension, device, GEOM_STATS, now=time.monotonic())
-    await _feed_stats(
-        extension,
-        second,
-        {**GEOM_STATS, "gd1": FLEET_DISTANCES[0] + 0.05},
-        now=time.monotonic(),
-    )
-
-    response = await geom_message(extension, builder, hub)
-
-    body = response.body
-    assert body["consistent"] is False
-    deviating = body["devices"][str(DEVICE_SYSID + 1)]
-    assert deviating["status"] == "deviates"
-    assert set(deviating["deviations"]) == {"AN0-AN1"}
-    assert "AN0-AN1" in deviating["detail"]
-    assert body["devices"][str(DEVICE_SYSID)]["status"] == "agree"
-
-    # a wider tolerance accepts it
-    response = await geom_message(extension, builder, hub, {"tolerance": 0.1})
-    assert response.body["consistent"] is True
-
-
-async def test_geom_reports_uncalibrated_manual_stale_and_unknown_tags(
-    extension, device, dialect, builder, hub
-):
-    add_rtls_cell_params(device)
-    second = make_second_tag(dialect)
-    third = make_second_tag(dialect, system_id=DEVICE_SYSID + 2)
-    wire_devices(extension, device, second, third)
-    await discover(extension, device)
-    for tag in (second, third):
+    with extension._subscribed_events() as events:
         await extension._process_datagram(
-            tag.heartbeat(), tag.address, time.monotonic()
+            _bundle(device, {**BUNDLED_REPORT, "gapcomms": 1800.0}),
+            device.address,
+            time.monotonic(),
         )
-    now = time.monotonic()
-    await _feed_stats(extension, device, {**GEOM_STATS, "geom": 2.0}, now=now)
-    await _feed_stats(extension, second, {**FULL_STATS, "geom": 0.0}, now=now)
-    await _feed_stats(extension, third, FULL_STATS, now=now)
+        # and from a device that is not known: a stall outlasts the timeout
+        stranger = FakeDevice(device.dialect, system_id=77)
+        await extension._process_datagram(
+            stranger.named_value_float("gaprt", 40.0), ("192.168.4.77", 3333), 0.0
+        )
+        kinds = []
+        while True:
+            try:
+                kinds.append(events.receive_nowait().kind)
+            except trio.WouldBlock:
+                break
 
-    response = await geom_message(extension, builder, hub)
-    body = response.body
-    assert body["consistent"] is False
-    assert body["reference"] is None
-    devices = body["devices"]
-    assert devices[str(DEVICE_SYSID)]["status"] == "calibrating"
-    assert devices[str(DEVICE_SYSID + 1)]["status"] == "manual"
-    assert devices[str(DEVICE_SYSID + 2)]["status"] == "unknown"
-
-    # silence makes a fit stale
-    extension._stats[DEVICE_SYSID]["geometryState"] = 3
-    extension._stats_at[DEVICE_SYSID] = now - 60
-    response = await geom_message(extension, builder, hub)
-    assert response.body["devices"][str(DEVICE_SYSID)]["status"] == "stale"
+    assert kinds.count("lane_gap") == 2
+    assert extension._stats[DEVICE_SYSID] == before
+    assert 77 not in extension._stats
 
 
-async def test_geom_names_why_a_tag_rejected_the_rig(extension, device, builder, hub):
-    """A placement outside the convention (two anchors swapped) is rejected
-    on the tag with a reason code; the verdict names it and blocks."""
-    add_rtls_cell_params(device)
+async def test_a_bundled_report_is_handled_once(extension, device):
+    _claim_flight_controller(device, 5, 1)
     await discover(extension, device)
-    await _feed_stats(
-        extension,
-        device,
-        {**FULL_STATS, "geom": 4.0, "gfail": 4.0, "gres": -5.83, "gdrift": 0.0},
-        now=time.monotonic(),
+    _set_uav_ids(extension, {5: "05"})
+    extension._refresh_uav_map()
+    joins = []
+    extension._mavlink_api = SimpleNamespace(
+        loaded=True, get_imu_temperatures=lambda uav_id: joins.append(uav_id) or [40.0]
     )
 
-    response = await geom_message(extension, builder, hub)
-    entry = response.body["devices"][str(DEVICE_SYSID)]
-    assert entry["status"] == "failed"
-    assert entry["reason"] == 4
-    assert entry["residualM"] == -5.83
-    assert "not a rectangle" in entry["detail"]
-    assert response.body["consistent"] is False
+    await extension._process_datagram(
+        _bundle(device, BUNDLED_REPORT), device.address, 0.0
+    )
+
+    assert joins == ["05"]
+    stats = [
+        b for b in extension.app.message_hub.broadcasts if b["type"] == "X-RTLS-STATS"
+    ]
+    assert len(stats) == 1
+    entry = stats[0]["stats"][str(DEVICE_SYSID)]
+    # the fields after the required set ride the same, first broadcast
+    assert entry["uwbRssiDbm"] == -81.5
+    assert entry["residualRmsM"] == 0.025
+    assert entry["imuTemperaturesC"] == [40.0]
 
 
-async def test_geom_ids_filter_and_validation(extension, device, dialect, builder, hub):
-    add_rtls_cell_params(device)
-    second = make_second_tag(dialect)
-    wire_devices(extension, device, second)
+async def test_a_report_inside_the_window_is_cached_then_flushed_once(
+    extension, device, builder, hub
+):
     await discover(extension, device)
     await extension._process_datagram(
-        second.heartbeat(), second.address, time.monotonic()
+        _bundle(device, BUNDLED_REPORT), device.address, 0.0
     )
-    cache_frame(extension, DEVICE_SYSID)
-    await _feed_stats(extension, device, GEOM_STATS, now=time.monotonic())
+    newer = {**BUNDLED_REPORT, "rate": 9.0}
+    await extension._process_datagram(_bundle(device, newer), device.address, 0.5)
 
-    response = await geom_message(extension, builder, hub, {"ids": [DEVICE_SYSID]})
-    assert set(response.body["devices"]) == {str(DEVICE_SYSID)}
-    assert response.body["consistent"] is True
+    def stats_broadcasts():
+        return [
+            b
+            for b in extension.app.message_hub.broadcasts
+            if b["type"] == "X-RTLS-STATS"
+        ]
 
-    response = await geom_message(extension, builder, hub, {"tolerance": 0})
-    assert response.body["type"] == "ACK-NAK"
-    response = await geom_message(extension, builder, hub, {"ids": [0]})
-    assert response.body["type"] == "ACK-NAK"
+    assert len(stats_broadcasts()) == 1
+    message = make_message(builder, {"type": "X-RTLS-STATS"})
+    response = await extension._handle_RTLS_STATS(message, None, hub)
+    assert response.body["stats"][str(DEVICE_SYSID)]["solveRateHz"] == 9.0
+
+    await extension._flush_pending_stats(now=1.0)
+    await extension._flush_pending_stats(now=2.5)
+    assert len(stats_broadcasts()) == 2
+    assert stats_broadcasts()[-1]["stats"][str(DEVICE_SYSID)]["solveRateHz"] == 9.0
 
 
-async def test_geom_anchors_are_not_graded(extension, device, builder, hub):
-    # an anchor image (role 3) carries no fit: it must not appear
+async def test_watchers_get_one_stats_event_per_report(extension, device):
+    await discover(extension, device)
+    with extension._subscribed_events() as events:
+        await extension._process_datagram(
+            _bundle(device, BUNDLED_REPORT), device.address, 0.0
+        )
+        kinds = []
+        while True:
+            try:
+                kinds.append(events.receive_nowait().kind)
+            except trio.WouldBlock:
+                break
+
+    assert kinds.count("stats") == 1
+
+
+# ---- anchor health stats ------------------------------------------------
+
+ANCHOR_STATS = {
+    "vbat": 7.9123,
+    "soc": 81.25,
+    "ibat": 0.4321,
+    "btemp": 24.56,
+    "lowbat": 0.0,
+    "pwrst": 5.0,
+    "pwrin": 5.0,
+    "chg": 3.0,
+    "chgblk": 0.0,
+    "uwbst": 2.0,
+    "rnghz": 49.876,
+    "urst": 1.0,
+    # the retired motion watch of older firmware: ignored
+    "moved": 1.0,
+    "tilt": 3.21,
+    "knocks": 4.0,
+    "elink": 1.0,
+    "edrop": 2.0,
+    "rssi": -61.0,
+    "wdisc": 3.0,
+    "wtxerr": 7.0,
+    "boots": 12.0,
+    "rstc": 1.0,
+}
+
+
+def test_stats_json_anchor_fields():
+    body = _stats_json(7, ANCHOR_STATS, "anchor-responder")
+
+    assert body == {
+        "id": 7,
+        "batteryVoltage": 7.912,
+        "batteryPercent": 81.2,
+        "batteryCurrentA": 0.432,
+        "batteryTemperatureC": 24.6,
+        "lowBattery": False,
+        "batteryWarning": False,
+        "powerState": "operating",
+        "powerInput": "poe",
+        "charging": "cv",
+        "chargeBlock": "none",
+        "uwbStatus": 2,
+        "rangingRateHz": 49.88,
+        "radioRestarts": 1,
+        "ethernetLink": True,
+        "ethernetDrops": 2,
+        "wifiRssiDbm": -61,
+        "wifiDisconnects": 3,
+        "wifiTxErrors": 7,
+        "bootCount": 12,
+        "resetCause": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "key", "names"),
+    [
+        (
+            "pwrst",
+            "powerState",
+            [
+                "booting",
+                "preview",
+                "standby",
+                "asleep",
+                "off",
+                "operating",
+                "stopping",
+                "shutdown",
+                "fault",
+            ],
+        ),
+        (
+            "pwrin",
+            "powerInput",
+            ["unknown", "battery", "usb", "usb-1.5a", "usb-3a", "poe"],
+        ),
+        ("chg", "charging", ["off", "idle", "cc", "cv", "topoff"]),
+        (
+            "chgblk",
+            "chargeBlock",
+            [
+                "none",
+                "no-profile",
+                "no-input",
+                "charger",
+                "gauge",
+                "temperature",
+                "gauge-inhibit",
+                "pack-voltage",
+                "charger-fault",
+                "overcurrent",
+                "stopping",
+            ],
+        ),
+    ],
+)
+def test_stats_json_maps_state_codes(name, key, names):
+    for code, expected in enumerate(names):
+        assert _stats_json(7, {name: float(code)}, "anchor-initiator")[key] == expected
+    # a code the server does not know, or not an exact integer, is unknown
+    for value in (float(len(names)), -1.0, 1.5):
+        assert _stats_json(7, {name: value}, "anchor-initiator")[key] == "unknown"
+    # a non-finite value is dropped like every other stat
+    assert key not in _stats_json(7, {name: math.nan}, "anchor-initiator")
+
+
+def test_stats_json_anchor_omits_absent_fields():
+    # every field is present only while its stat is: omitted means unknown
+    assert _stats_json(7, {"vbat": 8.0}, "anchor-initiator") == {
+        "id": 7,
+        "batteryVoltage": 8.0,
+    }
+
+
+def test_stats_json_unknown_role_is_tag_shaped():
+    # a tag's 10 s status report carries no solver stats either: only
+    # UWB_ROLE switches a device to the anchor shape
+    assert _stats_json(7, {"boots": 3.0, "rstc": 1.0})["solveRateHz"] == 0.0
+
+
+async def test_stats_take_the_anchor_shape_once_the_role_says_anchor(
+    extension, device, builder, hub
+):
+    device.respond_to_list = False  # the dump has not delivered UWB_ROLE
+    await discover(extension, device)
+    await extension._on_stats(DEVICE_SYSID, {"boots": 3.0}, 0.0)
+    assert extension._stats[DEVICE_SYSID]["solveRateHz"] == 0.0
+
     set_fake_param(device, "UWB_ROLE", 3, "uint8")
-    await discover(extension, device)
-    await _feed_stats(extension, device, GEOM_STATS, now=time.monotonic())
-
-    response = await geom_message(extension, builder, hub)
-    assert response.body["devices"] == {}
-    assert response.body["consistent"] is False
-
-
-async def test_geom_flags_live_drift_as_blocking(
-    extension, device, dialect, builder, hub
-):
-    add_rtls_cell_params(device)
-    second = make_second_tag(dialect)
-    wire_devices(extension, device, second)
-    await discover(extension, device)
     await extension._process_datagram(
-        second.heartbeat(), second.address, time.monotonic()
+        device._param_value("UWB_ROLE", 0), device.address, 1.0
     )
-    cache_frame(extension, DEVICE_SYSID, DEVICE_SYSID + 1)
-    await _feed_stats(extension, device, GEOM_STATS, now=time.monotonic())
-    # same fit, but this tag's live distances moved 5 cm since (a tripod)
-    await _feed_stats(
-        extension, second, {**GEOM_STATS, "gdrift": 0.05}, now=time.monotonic()
-    )
-
-    response = await geom_message(extension, builder, hub)
-    body = response.body
-    assert body["consistent"] is False
-    drifted = body["devices"][str(DEVICE_SYSID + 1)]
-    assert drifted["status"] == "drifted"
-    assert "5.0 cm" in drifted["detail"]
-    assert body["devices"][str(DEVICE_SYSID)]["status"] == "agree"
-
-    # the verify rule blocks on it too
-    wire_verify_fleet(extension, device, dialect)
-    extension._stats[DEVICE_SYSID + 1]["geometryDriftM"] = 0.05
-    response = await verify_message(extension, builder, hub)
-    rule = next(r for r in response.body["rules"] if r["id"] == "geometry")
-    assert rule["status"] == "fail"
-    assert "moved" in rule["detail"]
+    await extension._on_stats(DEVICE_SYSID, {"boots": 3.0}, 2.0)
+    assert extension._stats[DEVICE_SYSID] == {"id": DEVICE_SYSID, "bootCount": 3}
 
 
-async def test_geom_needs_the_live_drift(extension, device, builder, hub):
-    add_rtls_cell_params(device)
+def test_stats_json_tag_keeps_its_solver_defaults():
+    body = _stats_json(7, {"vbat": 8.0, "uwbst": 2.0, "boots": 3.0}, "tag")
+
+    assert body["solveRateHz"] == 0.0
+    assert body["anchorMask"] == 0
+    assert body["uwbStatus"] == 2
+    assert body["bootCount"] == 3
+
+
+async def test_anchor_stats_broadcast_without_the_tag_stat_set(extension, device):
+    add_rtls_cell_params(device, role=2, uwb_mac=1)
     await discover(extension, device)
-    cache_frame(extension, DEVICE_SYSID)
-    without_drift = {k: v for k, v in GEOM_STATS.items() if k != "gdrift"}
-    await _feed_stats(extension, device, without_drift, now=time.monotonic())
-    response = await geom_message(extension, builder, hub)
-    entry = response.body["devices"][str(DEVICE_SYSID)]
-    assert entry["status"] == "calibrating"
-    assert "drift" in entry["detail"]
-    assert response.body["consistent"] is False
 
-
-async def test_geom_waits_for_the_cell_id_of_a_partial_listing(
-    extension, device, dialect, builder, hub
-):
-    add_rtls_cell_params(device)
-    second = make_second_tag(dialect)
-    wire_devices(extension, device, second)
-    await discover(extension, device)
+    # stats the pinned SDK already accepts (pwrst, rnghz... need its bump)
     await extension._process_datagram(
-        second.heartbeat(), second.address, time.monotonic()
+        _bundle(device, {"vbat": 7.9, "soc": 80.0, "uwbst": 2.0}),
+        device.address,
+        0.0,
     )
-    cache_frame(extension, DEVICE_SYSID, DEVICE_SYSID + 1)
-    await _feed_stats(extension, device, GEOM_STATS, now=time.monotonic())
-    await _feed_stats(extension, second, GEOM_STATS, now=time.monotonic())
-    cached = extension._protocol.devices[DEVICE_SYSID + 1]
-    assert "CELL_ID" not in cached.params
-    # the listing is still being refilled: the tag's cell is unknown
-    cached.param_count = len(cached.params) + 1
-    response = await geom_message(extension, builder, hub)
-    entry = response.body["devices"][str(DEVICE_SYSID + 1)]
-    assert entry["status"] == "incomplete"
-    assert entry["missingParams"] == ["CELL_ID"]
-    assert response.body["consistent"] is False
-    # a complete listing that lacks CELL_ID is the legacy default cell
-    cached.param_count = len(cached.params)
-    response = await geom_message(extension, builder, hub)
-    assert response.body["devices"][str(DEVICE_SYSID + 1)]["status"] == "agree"
-    assert response.body["devices"][str(DEVICE_SYSID + 1)]["cell"] == "default"
 
-
-async def test_geom_references_are_per_cell(extension, device, dialect, builder, hub):
-    add_rtls_cell_params(device)
-    second = make_second_tag(dialect)
-    set_fake_param(second, "CELL_ID", "other", "custom")
-    wire_devices(extension, device, second)
-    await discover(extension, device)
-    await extension._process_datagram(
-        second.heartbeat(), second.address, time.monotonic()
-    )
-    cache_frame(extension, DEVICE_SYSID, DEVICE_SYSID + 1)
-    await _feed_stats(extension, device, GEOM_STATS, now=time.monotonic())
-    # a legitimately different cell: every distance 50 cm longer
-    other = {
-        **GEOM_STATS,
-        **{f"gd{i + 1}": d + 0.5 for i, d in enumerate(FLEET_DISTANCES)},
+    pushed = [
+        b for b in extension.app.message_hub.broadcasts if b["type"] == "X-RTLS-STATS"
+    ]
+    assert pushed[-1]["stats"][str(DEVICE_SYSID)] == {
+        "id": DEVICE_SYSID,
+        "batteryVoltage": 7.9,
+        "batteryPercent": 80.0,
+        "uwbStatus": 2,
     }
-    await _feed_stats(extension, second, other, now=time.monotonic())
 
-    response = await geom_message(extension, builder, hub)
-    body = response.body
-    assert body["consistent"] is True
-    assert body["reference"] is None  # two cells: no single reference
-    assert set(body["references"]) == {"default", "other"}
-    assert body["references"]["other"][0] == pytest.approx(
-        FLEET_DISTANCES[0] + 0.5, abs=1e-4
+
+# ---- TWR summary spread -------------------------------------------------
+
+
+def _twr_generation(device, time_boot_ms, *, distance=14.0, mad=0.0234, count=40):
+    """One responder TWR summary generation in one datagram, as the
+    firmware sends it (docs/reference/twr-summary.md)."""
+    frames = (
+        ("trcap", 1.0),
+        ("trseq", 7.0),
+        ("trmask", 1.0),
+        ("twr0001", distance),
+        ("twm0001", mad),
+        ("twn0001", float(count)),
     )
-    assert (
-        body["devices"][str(DEVICE_SYSID)] | {"cell": "default"}
-        == body["devices"][str(DEVICE_SYSID)]
+    return b"".join(
+        device.named_value_float(name, value, time_boot_ms) for name, value in frames
     )
-    assert body["devices"][str(DEVICE_SYSID + 1)]["cell"] == "other"
-    assert all(entry["status"] == "agree" for entry in body["devices"].values())
 
 
-async def test_geom_honors_the_advertised_role(extension, device, builder, hub):
-    # an anchor known from its state advertisement whose UWB_ROLE has not
-    # reached the parameter cache yet must not be graded as a tag
+async def test_twr_rows_carry_the_summary_spread(extension, device):
+    add_rtls_cell_params(device, role=3, uwb_mac=2)
     await discover(extension, device)
-    device_params = extension._protocol.devices[DEVICE_SYSID].params
-    device_params.pop("UWB_ROLE", None)
-    extension._adv[DEVICE_SYSID] = {"role": "anchor-responder"}
-    await _feed_stats(extension, device, FULL_STATS, now=time.monotonic())
 
-    response = await geom_message(extension, builder, hub)
-    assert response.body["devices"] == {}
-
-
-async def test_geom_waits_for_a_complete_distance_vector(
-    extension, device, builder, hub
-):
-    add_rtls_cell_params(device)
-    await discover(extension, device)
-    # only the first distance has arrived so far
-    partial = {
-        k: val
-        for k, val in GEOM_STATS.items()
-        if k not in ("gd2", "gd3", "gd4", "gd5", "gd6", "gd7")
+    await extension._process_datagram(
+        _twr_generation(device, 1000), device.address, 10.0
+    )
+    row = extension._inf_status(10.5)[str(DEVICE_SYSID)]["twr"][0]
+    assert row == {
+        "peerMac": 0x0001,
+        "distanceM": 14.0,
+        "ageMs": 500,
+        "madM": 0.0234,
+        "count": 40,
     }
-    cache_frame(extension, DEVICE_SYSID)
-    await _feed_stats(extension, device, partial, now=time.monotonic())
-    response = await geom_message(extension, builder, hub)
-    entry = response.body["devices"][str(DEVICE_SYSID)]
-    assert entry["status"] == "calibrating"
-    assert response.body["consistent"] is False
-    # a half top plane is equally incomplete
-    await _feed_stats(
-        extension, device, {"gd2": 9.2, "gd3": 12.5, "gd4": 4.0}, now=time.monotonic()
+
+    # a later distance without its complete generation (a lost frame) is
+    # not paired with the previous generation's spread
+    await extension._process_datagram(
+        device.named_value_float("twr0001", 14.2, 2000), device.address, 11.0
     )
-    response = await geom_message(extension, builder, hub)
-    assert response.body["devices"][str(DEVICE_SYSID)]["status"] == "calibrating"
-    # a four-anchor cell reports zeros for the top plane: complete
-    await _feed_stats(
-        extension,
-        device,
-        {"gd4": 0.0, "gd5": 0.0, "gd6": 0.0, "gd7": 0.0},
-        now=time.monotonic(),
-    )
-    response = await geom_message(extension, builder, hub)
-    entry = response.body["devices"][str(DEVICE_SYSID)]
-    assert entry["status"] == "agree"
-    assert entry["distancesM"][3:] == [None, None, None, None]
+    row = extension._inf_status(11.0)[str(DEVICE_SYSID)]["twr"][0]
+    assert row["distanceM"] == 14.2
+    assert "madM" not in row and "count" not in row
+
+    # loss drops the summary with the rows
+    extension._expire_devices(time.monotonic() + 1000.0)
+    assert DEVICE_SYSID not in extension._twr_summary
 
 
-async def test_geom_flags_a_differing_coordinate_frame(
-    extension, device, dialect, builder, hub
-):
-    add_rtls_cell_params(device)
-    second = make_second_tag(dialect)
-    set_fake_param(second, "ORIGIN_LAT_E7", 413900100, "int32")  # 1.1 m north
-    third = make_second_tag(dialect, system_id=DEVICE_SYSID + 2)
-    wire_devices(extension, device, second, third)
+# ---- lost devices and X-RTLS-FORGET -------------------------------------
+
+
+async def test_forget_drops_a_lost_device(extension, device, builder, hub):
     await discover(extension, device)
-    for tag in (second, third):
-        await extension._process_datagram(
-            tag.heartbeat(), tag.address, time.monotonic()
+    await _feed_stats(extension, device, FULL_STATS, now=0.0)
+    extension._expire_devices(time.monotonic() + 1000)
+    pushes = len(_inf_broadcasts(extension))
+
+    response = await extension._handle_RTLS_FORGET(
+        make_message(builder, {"type": "X-RTLS-FORGET", "ids": [DEVICE_SYSID, 99]}),
+        None,
+        hub,
+    )
+
+    assert response.body == {
+        "type": "X-RTLS-FORGET",
+        "result": {
+            str(DEVICE_SYSID): {"forgotten": True},
+            "99": {"forgotten": False, "detail": "No such device: 99"},
+        },
+    }
+    assert await _inf_status(extension, builder, hub) == {}
+    assert DEVICE_SYSID not in extension._stats
+    # the device list is pushed without the forgotten device
+    await extension._flush_pending_inf(now=time.monotonic() + 10.0)
+    broadcasts = _inf_broadcasts(extension)
+    assert len(broadcasts) == pushes + 1
+    assert broadcasts[-1]["status"] == {}
+
+
+async def test_forget_refuses_a_live_device(extension, device, builder, hub):
+    await discover(extension, device)
+
+    response = await extension._handle_RTLS_FORGET(
+        make_message(builder, {"type": "X-RTLS-FORGET", "id": DEVICE_SYSID}),
+        None,
+        hub,
+    )
+
+    assert response.body["result"] == {
+        str(DEVICE_SYSID): {
+            "forgotten": False,
+            "detail": f"Device {DEVICE_SYSID} is online",
+        }
+    }
+    assert str(DEVICE_SYSID) in await _inf_status(extension, builder, hub)
+
+
+async def test_forget_rejects_malformed_requests(extension, builder, hub):
+    for body in (
+        {"type": "X-RTLS-FORGET"},
+        {"type": "X-RTLS-FORGET", "ids": []},
+        {"type": "X-RTLS-FORGET", "ids": [True]},
+        {"type": "X-RTLS-FORGET", "id": "x"},
+    ):
+        response = await extension._handle_RTLS_FORGET(
+            make_message(builder, body), None, hub
         )
-    for tag in (device, second, third):
-        await _feed_stats(extension, tag, GEOM_STATS, now=time.monotonic())
-
-    # before the identity refill cached the frame, a fit is not certified
-    response = await geom_message(extension, builder, hub)
-    assert response.body["consistent"] is False
-    incomplete = response.body["devices"][str(DEVICE_SYSID + 1)]
-    assert incomplete["status"] == "incomplete"
-    assert "POS_YAW_DEG" in incomplete["missingParams"]
-
-    # the frame params as the identity refill would have cached them
-    cache_frame(extension, DEVICE_SYSID, DEVICE_SYSID + 2)
-    cache_frame(extension, DEVICE_SYSID + 1, lat=413900100)
-
-    response = await geom_message(extension, builder, hub)
-    body = response.body
-    assert body["consistent"] is False
-    odd = body["devices"][str(DEVICE_SYSID + 1)]
-    assert odd["status"] == "frame"
-    assert odd["frame"] == ["ORIGIN_LAT_E7"]
-    assert body["devices"][str(DEVICE_SYSID)]["status"] == "agree"
-    assert body["devices"][str(DEVICE_SYSID + 2)]["status"] == "agree"
-
-    set_cached_param(
-        extension._protocol.devices[DEVICE_SYSID + 1],
-        "ORIGIN_LAT_E7",
-        413900000,
-        "int32",
-    )
-    # the same rotation written as 360 is not a differing frame...
-    set_cached_param(
-        extension._protocol.devices[DEVICE_SYSID + 1], "POS_YAW_DEG", 450.0, "real32"
-    )
-    response = await geom_message(extension, builder, hub)
-    assert "frame" not in response.body["devices"][str(DEVICE_SYSID + 1)]
-    # ...while a non-finite yaw is no frame at all
-    set_cached_param(
-        extension._protocol.devices[DEVICE_SYSID + 1],
-        "POS_YAW_DEG",
-        float("inf"),
-        "real32",
-    )
-    response = await geom_message(extension, builder, hub)
-    assert response.body["devices"][str(DEVICE_SYSID + 1)]["status"] == "incomplete"
-    assert response.body["devices"][str(DEVICE_SYSID + 1)]["missingParams"] == [
-        "POS_YAW_DEG"
-    ]
-    set_cached_param(
-        extension._protocol.devices[DEVICE_SYSID + 1], "POS_YAW_DEG", 90.0, "real32"
-    )
-
-    # a different anchor count consumes a different table
-    set_cached_param(
-        extension._protocol.devices[DEVICE_SYSID + 1], "UWB_AN_COUNT", 4, "uint8"
-    )
-    response = await geom_message(extension, builder, hub)
-    assert response.body["devices"][str(DEVICE_SYSID + 1)]["frame"] == ["UWB_AN_COUNT"]
-    set_cached_param(
-        extension._protocol.devices[DEVICE_SYSID + 1], "UWB_AN_COUNT", 8, "uint8"
-    )
-
-    # a different range bias on one anchor solves differently too
-    set_cached_param(
-        extension._protocol.devices[DEVICE_SYSID + 1],
-        "ORIGIN_LAT_E7",
-        413900000,
-        "int32",
-    )
-    set_cached_param(
-        extension._protocol.devices[DEVICE_SYSID + 1], "UWB_AN3_BIAS_M", 0.25, "real32"
-    )
-    response = await geom_message(extension, builder, hub)
-    assert response.body["devices"][str(DEVICE_SYSID + 1)]["frame"] == [
-        "UWB_AN3_BIAS_M"
-    ]
-    set_cached_param(
-        extension._protocol.devices[DEVICE_SYSID + 1], "UWB_AN3_BIAS_M", 0.0, "real32"
-    )
-
-    # two slots swapped on one tag: same distances, different anchors
-    set_cached_param(
-        extension._protocol.devices[DEVICE_SYSID + 1],
-        "ORIGIN_LAT_E7",
-        413900000,
-        "int32",
-    )
-    set_cached_param(
-        extension._protocol.devices[DEVICE_SYSID + 1], "UWB_AN1_MAC", 3, "uint16"
-    )
-    set_cached_param(
-        extension._protocol.devices[DEVICE_SYSID + 1], "UWB_AN2_MAC", 2, "uint16"
-    )
-    response = await geom_message(extension, builder, hub)
-    odd = response.body["devices"][str(DEVICE_SYSID + 1)]
-    assert odd["status"] == "frame"
-    assert odd["frame"] == ["UWB_AN1_MAC", "UWB_AN2_MAC"]
+        assert response.body.get("type") == "ACK-NAK", body
 
 
-async def test_verify_passes_an_all_manual_fleet(
-    extension, device, dialect, builder, hub
+async def _noop():
+    return None
+
+
+async def test_sleep_on_an_offline_device_says_so(
+    extension, device, builder, hub, autojump_clock
 ):
-    second = wire_verify_fleet(extension, device, dialect)
+    await discover(extension, device)
+    extension._expire_devices(time.monotonic() + 1000)
+
+    response = await extension._handle_RTLS_SLEEP(
+        make_message(
+            builder, {"type": "X-RTLS-SLEEP", "ids": [DEVICE_SYSID], "sleeping": True}
+        ),
+        None,
+        hub,
+    )
+
+    entry = response.body["result"][str(DEVICE_SYSID)]
+    assert entry["accepted"] is False
+    assert entry["detail"] == f"Device {DEVICE_SYSID} is offline"
+
+
+async def test_param_set_refuses_remote_off(extension, device, builder, hub):
+    await discover(extension, device)
+    for value in (2, True, "1"):
+        response = await extension._handle_RTLS_PARAM_SET(
+            make_message(
+                builder,
+                {
+                    "type": "X-RTLS-PARAM-SET",
+                    "id": DEVICE_SYSID,
+                    "name": "SLEEP",
+                    "value": value,
+                },
+            ),
+            None,
+            hub,
+        )
+        assert response.body.get("type") == "ACK-NAK", value
+    assert device.params["SLEEP"][0] == bytes([0])
+
+
+# ---- retained identity across loss --------------------------------------
+
+
+async def test_a_returning_anchor_keeps_its_name(extension, device, builder, hub):
+    add_anchor_identity_params(device, uwb_mac=2)
+    await discover(extension, device)
+    assert (await _inf_status(extension, builder, hub))[str(DEVICE_SYSID)][
+        "name"
+    ] == "RTLS anchor A1"
+
+    extension._expire_devices(time.monotonic() + 1000)
+    # it returns, but its parameter dump has not landed (lost or slow)
+    device.respond_to_list = False
+    await discover(extension, device)
+
+    entry = (await _inf_status(extension, builder, hub))[str(DEVICE_SYSID)]
+    assert entry["online"] is True
+    assert entry["name"] == "RTLS anchor A1"
+    assert entry["role"] == "anchor-responder"
+    # live checks read only the new cache
+    assert extension._protocol.devices[DEVICE_SYSID].params == {}
+
+    # once the new snapshot is complete, the retained copy is dropped
+    device.respond_to_list = True
+    request = extension._protocol.request_param_list(DEVICE_SYSID)
+    await extension._send(*request)
+    assert DEVICE_SYSID not in extension._retained_params
+    entry = (await _inf_status(extension, builder, hub))[str(DEVICE_SYSID)]
+    assert entry["name"] == "RTLS anchor A1"
+
+
+# ---- stats freshness ----------------------------------------------------
+
+
+async def test_a_stat_the_device_stopped_sending_leaves_the_body(extension, device):
+    add_anchor_identity_params(device)
+    await discover(extension, device)
+
+    # the SDK ages out a stat the device stops sending (PoE pulled: no
+    # chargeBlock; gauge profile removed: no soc); the body follows it
+    await extension._on_stats(
+        DEVICE_SYSID, {"vbat": 7.9, "soc": 80.0, "chgblk": 0.0}, 0.0
+    )
+    await extension._on_stats(DEVICE_SYSID, {"vbat": 7.9}, 1.0)
+
+    assert extension._stats[DEVICE_SYSID] == {"id": DEVICE_SYSID, "batteryVoltage": 7.9}
+
+
+async def test_a_silent_stats_stream_goes_stale(extension, device):
+    add_anchor_identity_params(device)
+    await discover(extension, device)
+    await extension._on_stats(DEVICE_SYSID, {"vbat": 7.9}, 0.0)
+
+    await extension._flush_pending_stats(now=STATS_STALE_AFTER)
+    assert "stale" not in extension._stats[DEVICE_SYSID]
+
+    # no report for longer than three periods of the slowest one
+    await extension._flush_pending_stats(now=STATS_STALE_AFTER + 1.0)
+    assert extension._stats[DEVICE_SYSID]["stale"] is True
+    pushed = [
+        b for b in extension.app.message_hub.broadcasts if b["type"] == "X-RTLS-STATS"
+    ]
+    assert pushed[-1]["stats"][str(DEVICE_SYSID)]["stale"] is True
+
+    # the next report is fresh again
+    await extension._on_stats(DEVICE_SYSID, {"vbat": 7.8}, STATS_STALE_AFTER + 2.0)
+    assert "stale" not in extension._stats[DEVICE_SYSID]
+
+
+# ---- OTA species from the image's build receipt -------------------------
+
+
+def _signed_image(tmp_path, app, *, stale=False):
+    """An image with the receipt rtls-link-zephyr's scripts/build.sh writes
+    beside it."""
+    import hashlib
+    import json
+
+    image = tmp_path / "zephyr.signed.bin"
+    image.write_bytes(b"\x3d\xb8\xf3\x96" + b"\x00" * 60)
+    digest = hashlib.sha256(b"other build" if stale else image.read_bytes())
+    (tmp_path / "zephyr.signed.bin.receipt.json").write_text(
+        json.dumps(
+            {
+                "app": app,
+                "board": "axio_anchor" if app == "anchor" else "axiolight_esp32s3",
+                "git": "9b1573bd",
+                "sha256": digest.hexdigest(),
+                "mcuboot_digest": "00" * 32,
+            }
+        )
+    )
+    return image
+
+
+async def _start_ota(extension, builder, hub, image, **body):
+    message = make_message(
+        builder,
+        {"type": "X-RTLS-OTA", "id": DEVICE_SYSID, "image": str(image)} | body,
+    )
+    return await extension._handle_RTLS_OTA(message, None, hub)
+
+
+@pytest.mark.parametrize("declared", [None, "anchor"])
+async def test_ota_refuses_an_image_whose_receipt_names_another_species(
+    extension, device, builder, hub, tmp_path, declared
+):
+    device.params["UWB_ROLE"] = (bytes([1]), PARAM_TYPE_UINT8)  # a tag
+    await discover(extension, device)
+    image = _signed_image(tmp_path, "anchor")
+
+    body = {} if declared is None else {"role": declared}
+    response = await _start_ota(extension, builder, hub, image, **body)
+
+    assert response.body["type"] == "ACK-NAK"
+    assert "refusing to upload a anchor image" in response.body["reason"]
+    assert DEVICE_SYSID not in extension._ota_jobs
+
+
+async def test_ota_receipt_overrides_a_contradicting_declared_role(
+    extension, device, builder, hub, tmp_path
+):
+    # the operator flipped the declared role to match the device: the
+    # receipt still says anchor
+    device.params["UWB_ROLE"] = (bytes([1]), PARAM_TYPE_UINT8)
+    await discover(extension, device)
+    image = _signed_image(tmp_path, "anchor")
+
+    response = await _start_ota(extension, builder, hub, image, role="tag")
+
+    assert response.body["type"] == "ACK-NAK"
+    assert "its build receipt" in response.body["reason"]
+
+
+async def test_ota_refuses_a_stale_receipt(extension, device, builder, hub, tmp_path):
+    device.params["UWB_ROLE"] = (bytes([1]), PARAM_TYPE_UINT8)
+    await discover(extension, device)
+    image = _signed_image(tmp_path, "tag", stale=True)
+
+    response = await _start_ota(extension, builder, hub, image)
+
+    assert response.body["type"] == "ACK-NAK"
+    assert "stale receipt" in response.body["reason"]
+
+
+async def test_ota_job_names_the_species_and_its_source(
+    extension, device, builder, hub, tmp_path
+):
+    device.params["UWB_ROLE"] = (bytes([3]), PARAM_TYPE_UINT8)
+    await discover(extension, device)
+    extension._ota_upgrade = (
+        lambda address, image_path, *, timeout=10.0, on_progress=None: "9.9.9"
+    )
+    receipted = _signed_image(tmp_path, "anchor")
+    bare = tmp_path / "bare.bin"
+    bare.write_bytes(b"\x00" * 16)
+
+    async with trio.open_nursery() as nursery:
+        extension._nursery = nursery
+        response = await _start_ota(extension, builder, hub, receipted)
+        assert response.body["job"]["species"] == "anchor"
+        assert response.body["job"]["speciesSource"] == "receipt"
+        with trio.fail_after(5):
+            while extension._ota_jobs[DEVICE_SYSID]["status"] == "running":
+                await trio.sleep(0.01)
+        # without a receipt, the declared role is the fallback
+        response = await _start_ota(extension, builder, hub, bare, role="anchor")
+        assert response.body["job"]["speciesSource"] == "declared"
+        with trio.fail_after(5):
+            while extension._ota_jobs[DEVICE_SYSID]["status"] == "running":
+                await trio.sleep(0.01)
+    extension._nursery = None
+
+
+# ---- audit round: stale snapshots, lost devices, OTA export, forget ------
+
+
+async def test_a_stale_snapshot_does_not_pass_verify(extension, device, builder, hub):
+    from flockwave.server.ext.rtls.verify import _uwb_rule
+
+    await discover(extension, device)
+    await _feed_stats(extension, device, FULL_STATS, now=time.monotonic())
+    assert "no telemetry" not in _uwb_rule(extension)["detail"]
+
+    # the tag is lost and returns before it reports again: its kept snapshot
+    # is recent by harvest time, but stale
+    extension._expire_devices(time.monotonic() + 1000)
+    await discover(extension, device)
+    assert extension._stats[DEVICE_SYSID]["stale"] is True
+
+    rule = _uwb_rule(extension)
+    assert rule["status"] == "fail"
+    assert "no telemetry" in rule["detail"]
+
+
+async def test_a_lost_devices_late_datagram_is_ignored(extension, device):
+    add_rtls_cell_params(device, role=3, uwb_mac=2)
     await discover(extension, device)
     await extension._process_datagram(
-        second.heartbeat(), second.address, time.monotonic()
+        _bundle(device, {"vbat": 7.9, "pwrst": 5.0}), device.address, 0.0
     )
-    for sysid in (DEVICE_SYSID, DEVICE_SYSID + 1):
-        extension._stats[sysid]["geometryState"] = 0  # provisioned tables
+    extension._expire_devices(time.monotonic() + 1000)
+    kept = dict(extension._stats[DEVICE_SYSID])
 
-    response = await verify_message(extension, builder, hub)
-    rule = next(r for r in response.body["rules"] if r["id"] == "geometry")
-    assert rule["status"] == "pass", rule
-    assert "provisioned table" in rule["detail"]
+    # stats and TWR frames without a heartbeat (the SDK still decodes them)
+    await extension._process_datagram(
+        _bundle(device, {"vbat": 6.0, "twr0001": 14.0}), device.address, 1.0
+    )
+
+    assert extension._stats[DEVICE_SYSID] == kept
+    assert DEVICE_SYSID not in extension._twr
 
 
-async def test_geom_reports_requested_ids_that_are_not_online(
+async def test_inf_sleeping_follows_an_anchors_power_state(
     extension, device, builder, hub
 ):
-    add_rtls_cell_params(device)
+    add_rtls_cell_params(device, role=3, uwb_mac=2)
+    device.params["SLEEP"] = (bytes([1]), PARAM_TYPE_UINT8)  # heartbeats STANDBY
     await discover(extension, device)
-    cache_frame(extension, DEVICE_SYSID)
-    await _feed_stats(extension, device, GEOM_STATS, now=time.monotonic())
+    # standby, off and asleep all heartbeat STANDBY
+    assert extension._protocol.devices[DEVICE_SYSID].sleeping is True
 
-    response = await geom_message(extension, builder, hub, {"ids": [DEVICE_SYSID, 77]})
-    body = response.body
-    assert body["consistent"] is False
-    assert body["devices"]["77"]["status"] == "missing"
+    async def inf_sleeping(pwrst):
+        await extension._process_datagram(
+            device.named_value_float("pwrst", pwrst), device.address, 0.0
+        )
+        return (await _inf_status(extension, builder, hub))[str(DEVICE_SYSID)][
+            "sleeping"
+        ]
+
+    assert await inf_sleeping(2.0) is False  # plain standby
+    assert await inf_sleeping(4.0) is False  # off
+    assert await inf_sleeping(3.0) is True  # asleep
+
+
+async def test_start_ota_export_refuses_unchecked_images(extension, device, tmp_path):
+    device.params["UWB_ROLE"] = (bytes([1]), PARAM_TYPE_UINT8)
+    await discover(extension, device)
+    bare = tmp_path / "bare.bin"
+    bare.write_bytes(b"\x00" * 16)
+
+    with pytest.raises(
+        ValueError, match="no build receipt and no declared role; build it with"
+    ):
+        await extension.start_ota(DEVICE_SYSID, str(bare))
+    with pytest.raises(ValueError, match="refusing to upload a anchor image"):
+        await extension.start_ota(DEVICE_SYSID, str(_signed_image(tmp_path, "anchor")))
+    assert DEVICE_SYSID not in extension._ota_jobs
+
+
+async def test_forget_dedupes_ids_and_checks_a_single_id(
+    extension, device, builder, hub
+):
+    await discover(extension, device)
+    extension._expire_devices(time.monotonic() + 1000)
+
+    response = await extension._handle_RTLS_FORGET(
+        make_message(
+            builder, {"type": "X-RTLS-FORGET", "ids": [DEVICE_SYSID, DEVICE_SYSID]}
+        ),
+        None,
+        hub,
+    )
+    assert response.body["result"] == {str(DEVICE_SYSID): {"forgotten": True}}
+
+    for body in ({"id": True}, {"id": "42"}, {"id": 0}):
+        response = await extension._handle_RTLS_FORGET(
+            make_message(builder, {"type": "X-RTLS-FORGET", **body}), None, hub
+        )
+        assert response.body["type"] == "ACK-NAK", body
+
+
+async def test_commands_ignore_the_role_retained_from_before_a_loss(
+    extension, device, autojump_clock
+):
+    add_anchor_identity_params(device, uwb_mac=2)
+    await discover(extension, device)
+    extension._expire_devices(time.monotonic() + 1000)
+    device.respond_to_list = False
+    device.respond_to_read = False
+    await discover(extension, device)
+
+    # displayed as the anchor it was...
+    assert extension._device_role(DEVICE_SYSID) == "anchor-responder"
+    # ...but not commanded on that memory
+    assert await extension._command_role(DEVICE_SYSID, 1.0) is None
+
+
+async def test_a_stat_ages_out_on_the_next_frame_and_a_lost_anchor_keeps_its_last(
+    extension, device
+):
+    add_rtls_cell_params(device, role=3, uwb_mac=2)
+    await discover(extension, device)
+    t = time.monotonic()
+    report = {"vbat": 7.9, "lowbat": 1.0, "pwrst": 5.0, "chgblk": 2.0}
+    await extension._process_datagram(_bundle(device, report), device.address, t)
+    assert extension._stats[DEVICE_SYSID]["chargeBlock"] == "no-input"
+
+    # PoE is pulled: the next reports carry no chgblk, which ages out once
+    # a frame arrives after three report periods
+    later = {"vbat": 7.8, "lowbat": 1.0, "pwrst": 5.0}
+    await extension._process_datagram(_bundle(device, later), device.address, t + 4.0)
+    assert "chargeBlock" not in extension._stats[DEVICE_SYSID]
+
+    # the anchor goes silent and is lost: its stale snapshot still has the
+    # last battery and power state (a silent device's stats do not age)
+    await extension._process_expiry(t + 1000.0, logging.getLogger("test"))
+    kept = extension._stats[DEVICE_SYSID]
+    assert kept["stale"] is True
+    assert kept["batteryVoltage"] == 7.8
+    assert kept["batteryWarning"] is True
+    assert kept["powerState"] == "operating"
+
+
+@pytest.mark.parametrize(
+    ("lowbat", "low", "warning"),
+    [(0.0, False, False), (1.0, False, True), (2.0, True, False)],
+)
+def test_stats_json_battery_levels(lowbat, low, warning):
+    body = _stats_json(7, {"lowbat": lowbat}, "anchor-responder")
+    assert body["lowBattery"] is low
+    assert body["batteryWarning"] is warning
