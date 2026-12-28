@@ -60,9 +60,9 @@ class RTHPlan:
 class RTHPlanRegistry:
     """The RTH plans held by the UAVs, keyed by UAV ID.
 
-    The `.gdm` upload path registers the plan of a UAV once its `.gdmb` is
-    verified on the vehicle, and clears it when the UAV gets a show without
-    one.
+    Only verified plans belong here. The v1 uploader rejects provisional
+    RTH_PLAN blocks, so the registry stays empty in production. A slot
+    replacement or removal invalidates the previous plan before any write.
     """
 
     _plans: dict[str, RTHPlan]

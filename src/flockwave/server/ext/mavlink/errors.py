@@ -1,17 +1,21 @@
 """Error classes specific to the MAVLink extension."""
 
+from flockwave.server.errors import FlockwaveError
+
 from .enums import MAVMissionResult
 
 __all__ = (
+    "AutopilotNotIdentifiedError",
     "MAVLinkExtensionError",
     "UnknownFlightModeError",
     "InvalidSigningKeyError",
     "InvalidSystemIdError",
     "MissionAcknowledgmentError",
+    "ParameterNotFoundError",
 )
 
 
-class MAVLinkExtensionError(RuntimeError):
+class MAVLinkExtensionError(FlockwaveError):
     """Base class for all error classes related to the MAVLink extension."""
 
     pass
@@ -60,3 +64,24 @@ class MissionAcknowledgmentError(MAVLinkExtensionError):
         )
         message = f"{operation} returned {MAVMissionResult.describe(result)}"
         super().__init__(message)
+
+
+class ParameterNotFoundError(MAVLinkExtensionError):
+    """Error thrown when the UAV replied that it has no parameter with a given
+    name.
+    """
+
+    def __init__(self, name: str):
+        super().__init__(f"The drone has no parameter named {name}")
+        self.name = name
+
+
+class AutopilotNotIdentifiedError(MAVLinkExtensionError):
+    """Error thrown when a parameter is accessed before a heartbeat told us
+    which autopilot the UAV runs, i.e. how it encodes parameter values.
+    """
+
+    def __init__(self, uav_id: str):
+        super().__init__(
+            f"Autopilot of UAV {uav_id} not identified yet (no heartbeat), retry"
+        )

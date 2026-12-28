@@ -3,8 +3,10 @@
 from collections import defaultdict
 from logging import getLogger
 from time import time
+from unittest.mock import Mock, call
 
 from pytest import fixture, mark, raises
+from trio import sleep
 
 from flockwave.server.app import SkybrushServer
 from flockwave.server.ext.show.clock import ShowClock
@@ -17,7 +19,7 @@ from flockwave.server.ext.show.rth import (
     plan_rth_dispatch,
 )
 from flockwave.server.message_hub import MessageHub
-from flockwave.server.model.messages import FlockwaveMessage
+from flockwave.server.model.messages import FlockwaveMessage, FlockwaveResponse
 from flockwave.server.model.uav import UAVBase, UAVDriver
 
 TIMES_US = (2_000_000, 4_000_000, 6_000_000, 8_000_000)
@@ -135,6 +137,8 @@ class FakeApp:
 
     def __init__(self, uavs: dict[str, UAVBase]) -> None:
         self.uavs = uavs
+        self.message_hub = MessageHub()
+        self.command_execution_manager = Mock()
 
     def sort_uavs_by_drivers(self, uav_ids, response=None):
         result = defaultdict(list)
@@ -148,8 +152,6 @@ class FakeApp:
         return result
 
     async def dispatch_driver_method(self, *args):
-        # The real implementation; the fake only lacks the command manager,
-        # which synchronous driver results never touch.
         return await SkybrushServer.dispatch_driver_method(self, *args)  # type: ignore
 
 
@@ -172,7 +174,7 @@ def extension(driver) -> DroneShowExtension:
     ext.log = getLogger("test.show.rth")
     ext._clock = ShowClock()
     for uav_id in ("01", "02", "03", "04"):
-        ext._set_rth_plan(uav_id, "show-a", list(TIMES_US))
+        ext._rth_plans.set(uav_id, plan())
     return ext
 
 
@@ -250,7 +252,14 @@ async def test_handler_refuses_when_no_branch_time_remains(extension, driver):
 
 
 @mark.parametrize(
-    "body", [{}, {"ids": ["01"], "all": True}, {"all": False}, {"ids": "01"}]
+    "body",
+    [
+        {},
+        {"ids": ["01"], "all": True},
+        {"all": False},
+        {"ids": "01"},
+        {"ids": ["01", None]},
+    ],
 )
 async def test_handler_refuses_malformed_requests(extension, driver, body):
     start_show_clock(extension, 0.5)
@@ -260,10 +269,31 @@ async def test_handler_refuses_malformed_requests(extension, driver, body):
     assert driver.sent == []
 
 
-def test_info_lists_plan_holders(extension):
+async def test_regular_rth_keeps_results_errors_and_deferred_receipts(
+    extension, driver, monkeypatch
+):
+    app = extension.app
+    manager = app.command_execution_manager
+    manager.new.return_value.id = "receipt-3"
+    pending = sleep(0)
+    send = Mock(side_effect=[None, RuntimeError("refused"), pending])
+    monkeypatch.setattr(driver, "_send_return_to_home_signal_single", send)
+    ids = ["01", "02", "03"]
     message = FlockwaveMessage.from_json(  # type: ignore
-        {"$fw.version": "1.0", "id": "req-2", "body": {"type": "X-SHOW-RTH-INF"}},
+        {"$fw.version": "1.0", "id": "req-2", "body": {"type": "UAV-RTH", "ids": ids}},
         validate=False,
     )
-    response = extension.handle_SHOW_RTH_INF(message, None, MessageHub())
-    assert response.body["ids"] == ["01", "02", "03", "04"]
+    response = await SkybrushServer.dispatch_to_uavs(app, message, Mock(id="control"))
+    assert isinstance(response, FlockwaveResponse)
+    assert send.call_args_list == [call(app.uavs[i], transport=None) for i in ids]
+    assert driver.sent == []
+    assert response.body["result"] == {"01": None}
+    assert response.body["error"] == {
+        "02": "Error while sending return to home signal: refused"
+    }
+    assert response.body["receipt"] == {"03": "receipt-3"}
+    manager.new.assert_called_once_with(client_to_notify="control")
+    manager.mark_as_clients_notified.assert_not_called()
+    await response._notify_sent()
+    manager.mark_as_clients_notified.assert_called_once_with("receipt-3", pending)
+    await pending

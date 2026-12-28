@@ -174,8 +174,19 @@ class MAVMessageType(IntEnum):
     SCALED_IMU3 = 129
     BATTERY_STATUS = 147
     AUTOPILOT_VERSION = 148
+    EXTENDED_SYS_STATE = 245
     MAG_CAL_PROGRESS = 191  # ArduPilot-specific
     MAG_CAL_REPORT = 192
+
+
+class MAVLandedState(IntEnum):
+    """Values of the MAVLink ``MAV_LANDED_STATE`` enum used by OTA gates."""
+
+    UNDEFINED = 0
+    ON_GROUND = 1
+    IN_AIR = 2
+    TAKEOFF = 3
+    LANDING = 4
 
 
 class MAVMissionResult(IntEnum):
@@ -343,6 +354,19 @@ class MAVProtocolCapability(IntFlag):
 
     # Drone-show-firmware-specific extension
     DRONE_SHOW_MODE = 0x4000000
+
+
+class MAVParamError(IntEnum):
+    """Replica of the `MAV_PARAM_ERROR` enum of the MAVLink protocol, using
+    proper Python enums.
+    """
+
+    NO_ERROR = 0
+    DOES_NOT_EXIST = 1
+    VALUE_OUT_OF_RANGE = 2
+    PERMISSION_DENIED = 3
+    COMPONENT_NOT_FOUND = 4
+    READ_ONLY = 5
 
 
 class MAVResult(IntEnum):

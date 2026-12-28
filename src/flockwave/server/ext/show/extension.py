@@ -11,15 +11,31 @@ from trio_util import periodic
 
 from flockwave.server.ext.base import Extension
 from flockwave.server.model.clock import Clock
+from flockwave.server.model.log import Severity
 from flockwave.server.model.messages import FlockwaveMessage, FlockwaveResponse
 from flockwave.server.tasks import wait_for_dict_items, wait_until
 
 from .clock import ClockSynchronizationHandler, ShowClock, ShowEndClock
-from .config import DroneShowConfiguration, LightConfiguration, StartMethod
+from .config import (
+    AuthorizationScope,
+    DroneShowConfiguration,
+    LightConfiguration,
+    StartMethod,
+)
 from .logging import ShowUploadLoggingMiddleware
-from .rth import RTHPlan, RTHPlanRegistry, RTHRequestRefused, plan_rth_dispatch
+from .rth import RTHPlanRegistry, RTHRequestRefused, plan_rth_dispatch
 
-__all__ = ("construct", "dependencies", "description")
+__all__ = ("authorizes_flight", "construct", "dependencies", "description")
+
+
+def authorizes_flight(config: DroneShowConfiguration) -> bool:
+    """Whether a configuration lets the drones fly the show (live or
+    rehearsal; lights-only authorizations do not take off)."""
+    return config.authorized_to_start and config.authorization_scope in (
+        AuthorizationScope.LIVE,
+        AuthorizationScope.REHEARSAL,
+    )
+
 
 DEFAULT_RTH_COMMAND_LATENCY_MS = 1000
 """Default margin between the current show time and the earliest branch time
@@ -67,6 +83,7 @@ class DroneShowExtension(Extension):
         self._show_tasks = None
 
         self._config = DroneShowConfiguration()
+        self._last_not_ready_warning: tuple[object, str] | None = None
         self._lights = LightConfiguration()
 
         self._rth_plans = RTHPlanRegistry()
@@ -74,13 +91,15 @@ class DroneShowExtension(Extension):
 
     def exports(self) -> dict[str, Any]:
         return {
+            "clear_rth_plan": self._rth_plans.clear,
             "get_clock": self._get_clock,
             "get_configuration": self._get_configuration,
             "get_last_uploaded_show_metadata": self._get_last_uploaded_show_metadata,
             "get_light_configuration": self._get_light_configuration,
+            "get_point_of_no_return_seconds": self._get_point_of_no_return_seconds,
+            "is_start_locked": self._is_start_locked,
             "schedule_start": self._schedule_start,
-            "clear_rth_plan": self._rth_plans.clear,
-            "set_rth_plan": self._set_rth_plan,
+            "warn_start_not_ready": self._warn_start_not_ready,
         }
 
     def handle_SHOW_CFG(self, message, sender, hub):
@@ -126,6 +145,9 @@ class DroneShowExtension(Extension):
                         "live" if authorized else "none"
                     )
 
+            candidate = self._candidate(config)
+            self._ensure_start_not_moved(candidate)
+            self._ensure_anchors_allow_start(candidate)
             self._config.update_from_json(config)
             return hub.acknowledge(message)
         except Exception as ex:
@@ -146,8 +168,12 @@ class DroneShowExtension(Extension):
             target_ids = [
                 uav_id for uav_id in self._config.uav_ids if uav_id is not None
             ] or self._rth_plans.uav_ids
-        elif "all" not in body and isinstance(body.get("ids"), list):
-            target_ids = [str(uav_id) for uav_id in body["ids"]]
+        elif (
+            "all" not in body
+            and isinstance(body.get("ids"), list)
+            and all(isinstance(uav_id, str) and uav_id for uav_id in body["ids"])
+        ):
+            target_ids = body["ids"]
         else:
             return hub.acknowledge(
                 message,
@@ -186,12 +212,6 @@ class DroneShowExtension(Extension):
         )
         return response
 
-    def handle_SHOW_RTH_INF(self, message, sender, hub):
-        """Lists the drones that hold a certified RTH plan."""
-        return hub.create_response_or_notification(
-            body={"ids": self._rth_plans.uav_ids}, in_response_to=message
-        )
-
     def handle_SHOW_SETLIGHTS(self, message, sender, hub):
         try:
             self._lights.update_from_json(message.body.get("configuration", {}))
@@ -204,6 +224,10 @@ class DroneShowExtension(Extension):
         self._end_clock = ShowEndClock()
 
         self._clock_sync.log = logger
+        self._clock_sync.notify = lambda message: app.request_to_send_SYS_MSG_message(
+            message, severity=Severity.WARNING
+        )
+        self._clock_sync.notify_late_start = self._notify_late_start
         self._end_clock_sync.log = logger
 
         handlers = {
@@ -212,7 +236,6 @@ class DroneShowExtension(Extension):
             "SHOW-SETCFG": self.handle_SHOW_SETCFG,
             "SHOW-SETLIGHTS": self.handle_SHOW_SETLIGHTS,
             "X-SHOW-RTH": self.handle_SHOW_RTH,
-            "X-SHOW-RTH-INF": self.handle_SHOW_RTH_INF,
         }
 
         self._config.start_method = StartMethod(
@@ -221,14 +244,22 @@ class DroneShowExtension(Extension):
 
         try:
             point_of_no_return_seconds = int(
-                configuration.get("point_of_no_return_seconds", -10)
+                configuration.get("point_of_no_return_seconds", -12)
             )
         except ValueError:
             self.log.warning(
                 "Invalid value for 'point_of_no_return_seconds' in configuration, "
-                "using default value of -10 seconds"
+                "using default value of -12 seconds"
             )
-            point_of_no_return_seconds = -10
+            point_of_no_return_seconds = -12
+
+        if point_of_no_return_seconds > -12:
+            # The drones freeze their start 10 s before it; the schedule they
+            # freeze must stop changing early enough to reach all of them
+            self.log.warning(
+                "'point_of_no_return_seconds' must be -12 or earlier, using -12"
+            )
+            point_of_no_return_seconds = -12
 
         self._clock_sync.point_of_no_return_seconds = point_of_no_return_seconds
 
@@ -251,7 +282,7 @@ class DroneShowExtension(Extension):
             "Default show start method: %s", self._config.start_method.describe()
         )
         self.log.info(
-            "Timecode synchronization suspends at T = %d seconds",
+            "Show clock stops following the timecode from T = %d seconds to the end of the show",
             point_of_no_return_seconds,
         )
 
@@ -304,6 +335,35 @@ class DroneShowExtension(Extension):
                 )
                 await sleep_forever()
 
+    def _notify_late_start(self, message: str) -> None:
+        """Warns the operator about a start that reaches the drones too late,
+        if the server is going to start the show by itself."""
+        if (
+            self.app is not None
+            and self._config.start_method is StartMethod.AUTO
+            and self._config.authorized_to_start
+        ):
+            self.app.request_to_send_SYS_MSG_message(message, severity=Severity.WARNING)
+
+    def _warn_start_not_ready(self, reason: str) -> None:
+        """Warns the operator that not every drone of the show is ready for the
+        scheduled start. The start time and the authorization stay as they are:
+        cancelling is the operator's decision (a drone may be left out on
+        purpose, and a short network starvation is not a reason to abort).
+        The same reason is reported once per scheduled start.
+
+        Args:
+            reason: which drones are not ready and why, for the operator
+        """
+        key = (self._config.start_time_on_clock, reason)
+        if key == getattr(self, "_last_not_ready_warning", None):
+            return
+        self._last_not_ready_warning = key
+        message = f"Not every drone of the show is ready: {reason}"
+        self.log.warning(message)
+        if self.app is not None:
+            self.app.request_to_send_SYS_MSG_message(message, severity=Severity.WARNING)
+
     def _get_clock(self) -> ShowClock | None:
         """Returns a reference to the show clock."""
         return self._clock
@@ -316,17 +376,6 @@ class DroneShowExtension(Extension):
             return None
         return int(self._clock.seconds * 1_000_000)
 
-    def _set_rth_plan(self, uav_id: str, show_hash: str, times_us: list[int]) -> None:
-        """Records the RTH plan of the `.gdm` show that the given UAV holds.
-
-        Called by the `.gdm` upload path once the `.gdmb` of the UAV is
-        verified on the vehicle (AxioStack ``contracts/gdm-format.md`` §9.2).
-
-        Raises:
-            ValueError: if the branch times are not a valid RTH plan
-        """
-        self._rth_plans.set(uav_id, RTHPlan(show_hash, tuple(times_us)))
-
     def _schedule_start(self, start_time: float) -> None:
         """Schedules the show start at the given UNIX timestamp through the
         regular configuration-update path, exactly as if a client had set it
@@ -334,16 +383,105 @@ class DroneShowExtension(Extension):
         and to connected clients). Switches the start method to AUTO: the
         caller (e.g. the RC start reflector) has turned an external trigger
         into a concrete scheduled start owned by the server."""
-        self._config.update_from_json(
-            {
-                "start": {
-                    "time": start_time,
-                    "clock": None,
-                    "method": "auto",
-                    "authorized": self._config.authorized_to_start,
-                    "authorizationScope": self._config.authorization_scope.value,
-                }
+        config = {
+            "start": {
+                "time": start_time,
+                "clock": None,
+                "method": "auto",
+                "authorized": self._config.authorized_to_start,
+                "authorizationScope": self._config.authorization_scope.value,
             }
+        }
+        candidate = self._candidate(config)
+        self._ensure_start_not_moved(candidate)
+        self._ensure_anchors_allow_start(candidate)
+        self._config.update_from_json(config)
+
+    def _candidate(self, config: Any) -> DroneShowConfiguration | None:
+        """The configuration a SHOW-SETCFG update would produce, for the
+        start guards to judge; None for an update that is not a dict."""
+        if not isinstance(config, dict):
+            return None
+        updated = self._config.clone()
+        updated.update_from_json(config)
+        return updated
+
+    def _ensure_start_not_moved(self, updated: DroneShowConfiguration | None) -> None:
+        """Raises an error if the updated configuration moves a locked
+        start. Clearing a locked start (aborting the show) is allowed.
+        """
+        if updated is None or not self._is_start_locked():
+            return
+        if updated.start_time_on_clock is not None and (
+            updated.clock != self._config.clock
+            or updated.start_time_on_clock != self._config.start_time_on_clock
+            or updated.start_method != self._config.start_method
+        ):
+            point_of_no_return = self._clock_sync.point_of_no_return_seconds
+            raise RuntimeError(
+                f"The start is locked from T{point_of_no_return:.0f} s; only "
+                "abort (clear the start) is possible"
+            )
+
+    def _ensure_anchors_allow_start(
+        self, updated: DroneShowConfiguration | None
+    ) -> None:
+        """Raises an error if the updated configuration authorizes a flight
+        (live or rehearsal), or gives an authorized one a new start or more
+        drones, while the rtls extension refuses it (the anchors are not
+        locked). An abort is never refused: revoking, and clearing an
+        existing start whatever else the update changes; nor is a
+        lights-only authorization or removing drones."""
+        if updated is None or not authorizes_flight(updated):
+            return
+        current = self._config
+        if authorizes_flight(current):
+            if (
+                updated.start_time_on_clock is None
+                and current.start_time_on_clock is not None
+            ):
+                return
+            added = {i for i in updated.uav_ids if i} - set(current.uav_ids)
+            if not added and (
+                updated.start_time_on_clock,
+                updated.clock,
+                updated.start_method,
+            ) == (
+                current.start_time_on_clock,
+                current.clock,
+                current.start_method,
+            ):
+                return
+        refusal = self._anchor_start_refusal()
+        if refusal is not None:
+            raise RuntimeError(f"Show start refused: {refusal}")
+
+    def _anchor_start_refusal(self) -> str | None:
+        """The rtls extension's reason to refuse a show start, None when it
+        has none or is not loaded (no RTLS cell, no requirement)."""
+        if self.app is None:
+            return None
+        try:
+            rtls = self.app.import_api("rtls")
+            if not rtls.loaded:
+                return None
+            return rtls.show_start_refusal()
+        except (AttributeError, KeyError, RuntimeError):
+            return None
+
+    def _is_start_locked(self) -> bool:
+        """Returns whether the show start is final: from the point of no
+        return to the end of the show. The drones commit to their start ten
+        seconds before it; only an abort (clearing the start) remains.
+        """
+        clock = self._clock
+        point_of_no_return = self._clock_sync.point_of_no_return_seconds
+        if clock is None or not clock.running or point_of_no_return is None:
+            return False
+        seconds = clock.seconds
+        duration = self._config.duration
+        return seconds >= point_of_no_return and (
+            duration is None or seconds < duration
         )
 
     def _get_configuration(self) -> DroneShowConfiguration:
@@ -353,6 +491,12 @@ class DroneShowExtension(Extension):
     def _get_last_uploaded_show_metadata(self):
         """Returns the metadata of the last uploaded show."""
         return self._log_middleware.last_show_metadata if self._log_middleware else None
+
+    def _get_point_of_no_return_seconds(self) -> float | None:
+        """Returns the show clock time after which a started show no longer
+        follows changes of the clock it is synchronized to.
+        """
+        return self._clock_sync.point_of_no_return_seconds
 
     def _get_light_configuration(self) -> LightConfiguration:
         """Returns a copy of the current LED lgiht configuration."""
@@ -380,6 +524,15 @@ class DroneShowExtension(Extension):
         assert self.app is not None
         updated_signal = self.app.import_api("signals").get("show:config_updated")
         updated_signal.send(self, config=self._config.clone())
+
+        # Clients read the settings again: a start the server cancelled, or
+        # one that another client set, would not reach them otherwise
+        hub = self.app.message_hub
+        hub.enqueue_broadcast_message(
+            hub.create_notification(
+                {"type": "X-SHOW-CFG", "configuration": self._config.json}
+            )
+        )
 
     def _on_lights_updated(self, sender) -> None:
         """Handler that is called when the configuration of the LED lights was
@@ -432,6 +585,8 @@ class DroneShowExtension(Extension):
         if end_time is not None and duration is not None:
             end_time += duration
 
+        self._clock_sync.end_of_show_seconds = duration or None
+
         if self.app is None:
             self._clock_sync.disable_and_stop()
             self._end_clock_sync.disable_and_stop()
@@ -457,6 +612,13 @@ class DroneShowExtension(Extension):
                     self._end_clock_sync.synchronize_to(primary_clock, end_time)
                 else:
                     self._end_clock_sync.disable_and_stop()
+            elif time is not None and self._clock_sync.is_freewheeling_on(
+                clock_id, time
+            ):
+                self.log.warning(
+                    f"Clock {clock_id!r} is gone; the show clock keeps "
+                    f"freewheeling on the server clock"
+                )
             else:
                 self._clock_sync.disable_and_stop()
                 self._end_clock_sync.disable_and_stop()
@@ -565,7 +727,7 @@ schema = {
                 "beyond the point of no return. Typically you want to set this "
                 "to a negative value."
             ),
-            "default": -10,
+            "default": -12,
         },
         "rth_command_latency_ms": {
             "type": "integer",

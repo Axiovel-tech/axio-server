@@ -22,6 +22,7 @@ from flockwave.concurrency import (
 )
 from trio import (
     BrokenResourceError,
+    CancelScope,
     TooSlowError,
     as_safe_channel,
     move_on_after,
@@ -182,6 +183,7 @@ class OperationNotAcknowledgedError(MAVFTPError):
 
         super().__init__(message)
         self.code = code
+        self.errno = errno
         self.opcode = operation
 
 
@@ -422,6 +424,25 @@ class MAVFTPSession:
         return len(data)
 
 
+class _LinkRetryPolicy(AdaptiveExponentialBackoffPolicy):
+    """Keeps the longer timeout when two operations in a row needed retries.
+
+    The base class learns the round-trip time only from operations without
+    retries. On a link slower than the first timeout there would be none, and
+    every packet would be sent twice. A single retry is more likely a lost
+    packet, after which a longer timeout would only slow down the transfer.
+    """
+
+    _last_was_retried: bool = False
+
+    def notify_finished(self, retries_needed: int, rtt: float | None) -> None:
+        retried = retries_needed > 0
+        if retried and self._last_was_retried:
+            self._set_base_timeout(self._next_timeout)
+        self._last_was_retried = retried
+        super().notify_finished(retries_needed, rtt)
+
+
 class MAVFTP:
     """A single MAVFTP connection to a PixHawk over a MAVLink connection."""
 
@@ -445,20 +466,51 @@ class MAVFTP:
     """An iterator yielding sequence numbers for the connection."""
 
     @classmethod
-    def for_uav(cls, uav: MAVLinkUAV):
+    def for_uav(
+        cls,
+        uav: MAVLinkUAV,
+        *,
+        retry_policy: RetryPolicy | None = None,
+    ):
         """Constructs a MAVFTP connection object to the given UAV."""
         sender = partial(uav.driver.send_packet, target=uav)
-        return cls(sender)
+        return cls(sender, retry_policy=retry_policy)
 
-    def __init__(self, sender: UAVBoundPacketSenderFn):
+    @classmethod
+    @asynccontextmanager
+    async def use_for_uav(
+        cls,
+        uav: MAVLinkUAV,
+        *,
+        retry_policy: RetryPolicy | None = None,
+    ) -> AsyncIterator[MAVFTP]:
+        """Use the UAV's single exclusive MAVFTP connection.
+
+        Closing a MAVFTP connection resets every remote session, so two local
+        connections to one UAV cannot safely overlap.
+        """
+        async with uav.mavftp_lock:
+            ftp = cls.for_uav(uav, retry_policy=retry_policy)
+            try:
+                yield ftp
+            finally:
+                with CancelScope(shield=True):
+                    await ftp.aclose()
+
+    def __init__(
+        self,
+        sender: UAVBoundPacketSenderFn,
+        *,
+        retry_policy: RetryPolicy | None = None,
+    ):
         """Constructor."""
         self._closed = False
         self._closing = False
 
-        self._retry_policy = AdaptiveExponentialBackoffPolicy(
-            max_retries=600,
-            base_timeout=0.1,
-            max_timeout=3,
+        self._retry_policy = (
+            retry_policy
+            if retry_policy is not None
+            else _LinkRetryPolicy(max_retries=600, base_timeout=0.1, max_timeout=3)
         )
 
         self._path = PurePosixPath("/")
@@ -693,6 +745,15 @@ class MAVFTP:
         """Removes a file at the given path in the MAVFTP session."""
         path = self._resolve(path)
         message = MAVFTPMessage(MAVFTPOpCode.REMOVE_FILE, data=path)
+        await self._send_and_wait(message)
+
+    async def rename(self, source: FTPPath, destination: FTPPath) -> None:
+        """Atomically renames a file on the remote filesystem."""
+        source = self._resolve(source)
+        destination = self._resolve(destination)
+        message = MAVFTPMessage(
+            MAVFTPOpCode.RENAME, data=source + b"\x00" + destination
+        )
         await self._send_and_wait(message)
 
     @asynccontextmanager

@@ -12,31 +12,42 @@ experimental (``X-`` prefixed) message types on the message hub; see
 
 from __future__ import annotations
 
+import json
 import math
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import partial
-from typing import TYPE_CHECKING, Any, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
 import trio
 import trio.socket
 from flockwave.gps.vectors import GPSCoordinate
 from rtlslink import (
     STATS_FIELDS,
+    Origin,
     ProtocolEvent,
+    RtlsDevice,
     RtlsProtocol,
+    anchor_location,
     decode_param_value,
     encode_param_value,
     firmware_version,
+    ned_to_global_e7,
     param_type_from_name,
     param_type_to_name,
     parse_address,
+    role_from_params,
 )
 from rtlslink.dialect import load_dialect
+from rtlslink.flash import read_receipt
 from rtlslink.protocol import (
+    ANCHOR_CHARGE_BLOCKS,
+    ANCHOR_CHARGE_PHASES,
+    ANCHOR_LOW_BATTERY,
+    ANCHOR_POWER_INPUTS,
+    ANCHOR_POWER_STATES,
     PARAM_ACK_ACCEPTED,
     PARAM_ACK_IN_PROGRESS,
-    RTLS_COMPONENT_ID,
 )
 
 try:
@@ -50,9 +61,30 @@ except ImportError:  # pragma: no cover
 from flockwave.server.ext.base import Extension
 from flockwave.server.registries.errors import RegistryFull
 
-from .cell_compat import cell_from_params, ned_to_global_e7, role_from_params
+from .anchor_lock import (
+    anchor_views,
+    handle_lock_request,
+    lock_json,
+    locked_detail,
+    show_gate,
+)
+from .anchor_sleep import (
+    ANCHOR_WRITE_TIMEOUT,
+    lacks_param,
+    set_anchor_sleep,
+    sleep_error,
+)
+from .cell_settings import cell_view, handle_cell_request
+from .cluster_clock import ClusterClock
 from .fc_identity import FlightController, flight_controller_claims, uav_ids_for_claims
-from .show_clock import ShowClockPinManager
+from .survey import Survey, handle_survey_request
+from .survey_view import (
+    location_from_params,
+    stored_location,
+    survey_inputs,
+    survey_json,
+)
+from .tag_table import TABLE_STAT, TAG_SURVEY_STATS, AnchorTable
 
 if TYPE_CHECKING:
     from flockwave.server.message_hub import MessageHub
@@ -100,6 +132,12 @@ ROLE_SPECIES = {1: "tag", 2: "anchor", 3: "anchor"}
 #: how often per-device stats notifications are broadcast at most, in seconds
 STATS_INTERVAL = 1.0
 
+#: seconds without any stats report after which a live device's snapshot is
+#: marked stale: three periods of the slowest report (the 10 s status one).
+#: Single stats the device stops sending are aged out by the SDK, and the
+#: snapshot is rebuilt from the SDK's on every report.
+STATS_STALE_AFTER = 30.0
+
 #: NAMED_VALUE_FLOAT names of the tag's position-estimate debug stream
 #: (rtls-link-zephyr#14): the solved NED triple plus the reported NE sigma,
 #: emitted per solve when the tag's ``POS_DBG_HZ`` parameter is nonzero
@@ -141,23 +179,14 @@ INF_INTERVAL = 1.0
 #: refreshing between transitions
 INF_REFRESH_INTERVAL = 10.0
 
-#: default UDP port of the firmware's phone-home / state-advertisement
-#: datagrams (CONFIG_RTLS_LINK_NET_PHONE_HOME_PORT; mirrors
-#: rtlslink.advertisement.ADVERTISEMENT_PORT without requiring the module,
-#: which pre-advertisement SDK pins do not ship)
-DEFAULT_ADVERTISEMENT_PORT = 3343
+#: UDP port of the management socket: the boards stream their telemetry
+#: to MGMT_HOST:MGMT_PORT, and this is the firmware's MGMT_PORT default
+DEFAULT_LISTEN_PORT = 3343
 
-#: active-mode presence defaults: the classic 2 s heartbeat probe with a
-#: 6 s liveness timeout (three missed probes)
+#: presence defaults: a 2 s heartbeat probe with a 6 s liveness timeout
+#: (three missed probes)
 DEFAULT_HEARTBEAT_INTERVAL = 2.0
 DEFAULT_DEVICE_TIMEOUT = 6.0
-
-#: passive-mode presence defaults: a slow 60 s "hello" (boards still need
-#: to learn the server address for their unicast telemetry, and legacy
-#: boards without advertisement firmware still need an occasional probe)
-#: and a 30 s timeout = 3x the firmware's 10 s advertisement period
-DEFAULT_HELLO_INTERVAL = 60.0
-DEFAULT_PASSIVE_DEVICE_TIMEOUT = 30.0
 
 #: heartbeat system_status values the sleep latch derives from (STANDBY =
 #: sleeping, ACTIVE = awake); numeric MAVLink enum values mirrored here --
@@ -172,8 +201,7 @@ MAV_STATE_ACTIVE = 4
 #: refill would race its own trigger and duplicate the dump
 REFILL_INITIAL_DELAY = 15.0
 
-#: minimum spacing between identity-refill retry rounds, in seconds; in
-#: passive mode the (longer) hello interval paces the rounds instead
+#: minimum spacing between identity-refill retry rounds, in seconds
 REFILL_MIN_INTERVAL = 10.0
 
 #: targeted re-request rounds before the refill gives up on a device
@@ -192,20 +220,20 @@ REFILL_READ_SPACING = 0.01
 #: into an unbounded burst of read requests)
 REFILL_MAX_ANCHOR_TABLE = 16
 
-#: identity params a tag must carry for its cell geometry to render
-#: (see :func:`_has_cell_geometry`) — plus ``POS_YAW_DEG`` (reported by
-#: the fleet-verification yaw rule) and ``CELL_ID`` (cell naming), which
-#: are optional on older registries: the refill repairs dump-loss holes
-#: in them too. A name genuinely absent from an older registry costs the
+#: what places a tag's cell frame on the map; the lowest online tag of a cell
+#: gives its anchors their map positions
+ORIGIN_PARAMS = ("ORIGIN_LAT_E7", "ORIGIN_LON_E7", "ORIGIN_ALT_MM")
+
+#: identity params of a tag: the origin, ``POS_YAW_DEG`` (the fleet
+#: verification compares both across a cell) and ``CELL_ID`` (cell naming),
+#: which are optional on older registries: the refill repairs dump-loss
+#: holes in them. A name genuinely absent from an older registry costs the
 #: capped retry rounds and is then left alone.
-TAG_IDENTITY_PARAMS = (
-    "ORIGIN_LAT_E7",
-    "ORIGIN_LON_E7",
-    "ORIGIN_ALT_MM",
-    "UWB_AN_COUNT",
-    "POS_YAW_DEG",
-    "CELL_ID",
-)
+TAG_IDENTITY_PARAMS = (*ORIGIN_PARAMS, "POS_YAW_DEG", "CELL_ID")
+
+#: how often an anchor's ``UWB_LOC`` is read again at most, in seconds, while
+#: it advertises another survey ID than the cached value holds
+LOCATION_READ_INTERVAL = 5.0
 
 #: how long an accepted sleep/wake transaction's outcome overrides
 #: contradicting heartbeats, in seconds. The firmware acks the SLEEP write
@@ -228,8 +256,17 @@ class RtlsExtension(Extension):
         self._nursery: Optional[trio.Nursery] = None
         self._watchers: list[trio.MemorySendChannel] = []
         self._ota_jobs: dict[int, dict[str, Any]] = {}
-        #: latest health-telemetry snapshot per device (server body shape)
+        #: latest health-telemetry snapshot per device (server body shape);
+        #: a lost device's last snapshot stays, marked ``stale``
         self._stats: dict[int, dict[str, Any]] = {}
+        #: devices that went silent, as last seen (the SDK's device object):
+        #: listed offline in X-RTLS-INF until an operator forgets them
+        #: (X-RTLS-FORGET) or the extension stops. Never consulted as live.
+        self._lost: dict[int, RtlsDevice] = {}
+        #: decoded parameters of a lost device that came back, standing in
+        #: for its role and name until its new snapshot is complete (the
+        #: SDK starts a rediscovered device with an empty cache)
+        self._retained_params: dict[int, dict[str, Any]] = {}
         #: feed-clock harvest time of each stats snapshot: consumers that
         #: judge "is this tag healthy NOW" (fleet verify) must not trust
         #: an indefinitely cached snapshot from a stream that went silent
@@ -255,6 +292,10 @@ class RtlsExtension(Extension):
         #: publish their own port in the sim manifest, which the generated
         #: config forwards (rtlslink.sim.gcs_config_from_manifest).
         self._smp_ports: dict[tuple[str, int], int] = {}
+        #: an X-RTLS-CELL apply is running (cell_settings.py: one at a time)
+        self._cell_applying = False
+        #: the anchor survey (survey.py: one at a time)
+        self._survey = Survey(self)
         #: True while an X-RTLS-VERIFY run is in flight; a second
         #: concurrent run is refused (fleet-wide MAVLink param reads
         #: must not be hammered)
@@ -269,20 +310,25 @@ class RtlsExtension(Extension):
         #: anchor-beacon registration (config ``register_beacons: false`` or no
         #: beacon extension loaded)
         self._beacon_api = None
-        #: live anchor beacons we own, keyed by stable beacon id
-        #: (``rtls::<cell>::anchor_<i>``) -> (beacon, ExitStack-less context)
+        #: live anchor beacons we own, keyed by the anchor's X-RTLS-INF id
+        #: -> (beacon, ExitStack-less context)
         self._anchor_beacons: dict[str, tuple[Any, Any]] = {}
-        #: which device (a tag) currently supplies the cell geometry for a
-        #: given cell id; lets us re-home a cell onto another live tag when the
-        #: source tag is lost
-        self._anchor_cell_sources: dict[str, int] = {}
-        #: cluster->GPS pin lifecycle for the UWB-timebase show clock
-        #: (``None`` when disabled via config ``show_clock_pin: false``)
-        self._show_clock: Optional[ShowClockPinManager] = None
+        #: each tag's anchor table, assembled over the rotation of its
+        #: ``antbl`` stat
+        self._anchor_tables: dict[int, AnchorTable] = {}
+        #: the advertised survey ID an anchor's ``UWB_LOC`` was last read
+        #: again for, and when (see :meth:`_follow_advertised_survey`)
+        self._location_asked: dict[int, tuple[float, float]] = {}
+        #: wall-clock estimate of the UWB cluster clock that the drones count
+        #: the show start in
+        self._cluster_clock = ClusterClock()
         #: latest inter-anchor TWR telemetry per device:
         #: system_id -> {peer_mac: (measured_distance_m, harvest_monotonic_s)}.
         #: Surfaced in X-RTLS-INF (with a derived age); pruned on device loss.
         self._twr: dict[int, dict[int, tuple[float, float]]] = {}
+        #: latest complete inter-anchor TWR summary generation per device:
+        #: system_id -> {peer_mac: (mad_m, count, harvest_monotonic_s)}
+        self._twr_summary: dict[int, dict[int, tuple[float, int, float]]] = {}
         #: dedicated MAVLink parser for the position-estimate debug stream
         #: (lazily created; see :meth:`_scan_pos_debug`)
         self._pos_parser = None
@@ -298,34 +344,14 @@ class RtlsExtension(Extension):
         #: stats throttle
         self._last_pos_broadcast: dict[int, float] = {}
         self._last_pos_sent: dict[int, dict[str, Any]] = {}
-        #: ``rtlslink.advertisement.parse_advertisement`` once resolved (a
-        #: seam: tests may pre-set a fake); ``None`` while unresolved or when
-        #: the pinned SDK predates the advertisement module
-        self._parse_advertisement = None
-        #: passive-presence mode (config ``passive``): the active heartbeat
-        #: slows to the hello cadence and ANY attributable inbound datagram
-        #: refreshes device liveness, not just heartbeats
-        self._passive = False
-        #: management UDP port of the fleet (config ``port``); an
-        #: advertisement's source IP is combined with it to form the
-        #: device's real address (the datagram leaves a throwaway socket)
-        self._management_port = 3333
-        #: socket of the state-advertisement listener; ``None`` when the
-        #: listener is disabled (config, or a pre-advertisement SDK pin)
-        self._adv_sock = None
-        #: latest advertisement-borne enrichment per device (keys among
-        #: ``firmwareVersion``/``role``/``uptimeMs``); fresher than the
-        #: param cache, pruned on device loss
-        self._adv: dict[int, dict[str, Any]] = {}
+        #: latest uptime per device from its periodic SYSTEM_TIME, in ms;
+        #: pruned on device loss
+        self._uptime_ms: dict[int, int] = {}
         #: last-known sleep latch per device: system_id -> (sleeping, stamp)
         #: where the stamp is the monotonic time of the heartbeat (or
         #: authoritative sleep/wake transaction) that reported it; drives
-        #: the X-RTLS-INF push on an ACTIVE<->STANDBY flip and the
-        #: staleness cutoff in :meth:`_device_json`
+        #: the X-RTLS-INF push on an ACTIVE<->STANDBY flip
         self._sleeping: dict[int, tuple[bool, float]] = {}
-        #: device-liveness timeout from the presence config, mirrored here
-        #: as the sleep-latch staleness cutoff
-        self._device_timeout = DEFAULT_DEVICE_TIMEOUT
         #: authoritative sleep-state pins from accepted sleep/wake
         #: transactions: system_id -> (expected_sleeping, deadline); while
         #: pinned, contradicting heartbeats are overridden (see
@@ -342,7 +368,7 @@ class RtlsExtension(Extension):
         #: or the attempt cap is reached — until the next rediscovery
         self._refill: dict[int, dict[str, Any]] = {}
         #: spacing between refill retry rounds; recomputed in run() from
-        #: the presence config (the hello interval paces passive mode)
+        #: the heartbeat interval
         self._refill_interval = max(DEFAULT_HEARTBEAT_INTERVAL, REFILL_MIN_INTERVAL)
         #: lazy proxy of the mavlink extension's API (``None`` when the
         #: extension module is unavailable); resolves the MAVLink system id
@@ -353,6 +379,8 @@ class RtlsExtension(Extension):
         #: :meth:`_poll_uav_map` -- never persisted
         self._fc_claims: dict[int, FlightController] = {}
         self._uav_map: dict[int, str] = {}
+        #: whether a flight may be authorized only with the anchors locked
+        self._lock_required_for_show = True
 
     async def run(self, app, configuration, logger):
         # Fail fast on the classic standalone-harness mistake: the server
@@ -371,12 +399,12 @@ class RtlsExtension(Extension):
         targets, self._smp_ports = _configured_devices(
             configuration.get("devices", []), port
         )
-        broadcast = _configured_addresses(
-            configuration.get("broadcast", ["255.255.255.255"]), port
-        )
+        listen_port = int(configuration.get("listen_port", DEFAULT_LISTEN_PORT))
         register_beacons = bool(configuration.get("register_beacons", True))
-        if bool(configuration.get("show_clock_pin", True)):
-            self._show_clock = ShowClockPinManager(self)
+        self._lock_required_for_show = bool(
+            configuration.get("lock_required_for_show", True)
+        )
+        self._cluster_clock.log = self.log
         self._beacon_api = app.import_api("beacon") if register_beacons else None
 
         # Lazy import: the proxy resolves once the mavlink extension loads
@@ -388,71 +416,43 @@ class RtlsExtension(Extension):
         except (KeyError, RuntimeError):
             self._mavlink_api = None
 
-        self._passive = bool(configuration.get("passive", False))
-        self._management_port = port
-        heartbeat_interval, device_timeout = _presence_config(configuration)
-        self._device_timeout = device_timeout
+        heartbeat_interval = float(
+            configuration.get("heartbeat_interval", DEFAULT_HEARTBEAT_INTERVAL)
+        )
+        device_timeout = float(
+            configuration.get("device_timeout", DEFAULT_DEVICE_TIMEOUT)
+        )
         self._refill_interval = max(heartbeat_interval, REFILL_MIN_INTERVAL)
+
+        sock = trio.socket.socket(trio.socket.AF_INET, trio.socket.SOCK_DGRAM)
+        try:
+            # no SO_REUSEADDR: a second process on the port must fail here
+            # instead of silently taking a share of the boards' streams
+            await sock.bind(("0.0.0.0", listen_port))
+        except OSError as ex:
+            sock.close()
+            raise RuntimeError(
+                f"rtls: cannot bind the management socket to UDP :{listen_port} "
+                f"({ex}); the boards stream their telemetry to this port"
+            ) from ex
+        self._sock = sock
 
         dialect = load_dialect()
         self._protocol = protocol = RtlsProtocol(
             dialect,
             targets=targets,
-            broadcast_targets=broadcast,
             heartbeat_interval=heartbeat_interval,
             device_timeout=device_timeout,
         )
 
-        sock = trio.socket.socket(trio.socket.AF_INET, trio.socket.SOCK_DGRAM)
-        sock.setsockopt(trio.socket.SOL_SOCKET, trio.socket.SO_BROADCAST, 1)
-        await sock.bind(("0.0.0.0", 0))
-        self._sock = sock
-
-        # Passive presence: listen for the firmware's autonomous state
-        # advertisements (phone-home datagrams) next to the active
-        # management conversation. Both a config of 0/None and a pinned
-        # SDK without the advertisement parser disable the listener; the
-        # rest of the extension is unaffected either way.
-        advertisement_port = int(
-            configuration.get("advertisement_port", DEFAULT_ADVERTISEMENT_PORT) or 0
-        )
-        if advertisement_port:
-            if self._parse_advertisement is None:
-                self._parse_advertisement = _load_advertisement_parser(logger)
-            if self._parse_advertisement is not None:
-                adv_sock = trio.socket.socket(
-                    trio.socket.AF_INET, trio.socket.SOCK_DGRAM
-                )
-                try:
-                    # deliberately NO SO_REUSEADDR: on Linux it would let a
-                    # second reuse-enabled listener bind the same port and
-                    # silently steal unicast delivery — a collision must
-                    # fail loudly (EADDRINUSE) into the warning below
-                    await adv_sock.bind(("0.0.0.0", advertisement_port))
-                except OSError as ex:
-                    adv_sock.close()
-                    logger.warning(
-                        f"rtls: cannot listen for state advertisements on "
-                        f"UDP :{advertisement_port} ({ex}); passive "
-                        f"presence disabled"
-                    )
-                else:
-                    self._adv_sock = adv_sock
-
         logger.info(
-            f"rtls: managing devices on UDP :{port} "
-            f"({len(targets)} static, broadcast {len(broadcast)}, "
-            f"{'passive' if self._passive else 'active'} presence, "
-            f"advertisements "
-            + (f"on UDP :{advertisement_port}" if self._adv_sock is not None else "off")
-            + ")"
+            f"rtls: listening for board streams on UDP :{sock.getsockname()[1]}, "
+            f"{len(targets)} listed devices heartbeated on UDP :{port}"
         )
 
         try:
             async with trio.open_nursery() as nursery:
                 self._nursery = nursery
-                if self._adv_sock is not None:
-                    nursery.start_soon(self._run_advertisement_loop, self._adv_sock)
                 with app.message_hub.use_message_handlers(
                     {
                         "X-RTLS-INF": self._handle_RTLS_INF,
@@ -463,25 +463,35 @@ class RtlsExtension(Extension):
                         "X-RTLS-OTA": self._handle_RTLS_OTA,
                         "X-RTLS-STATS": self._handle_RTLS_STATS,
                         "X-RTLS-POS": self._handle_RTLS_POS,
-                        "X-RTLS-GEOM": self._handle_RTLS_GEOM,
                         "X-RTLS-VERIFY": self._handle_RTLS_VERIFY,
+                        "X-RTLS-FORGET": self._handle_RTLS_FORGET,
+                        "X-RTLS-LOCK": self._handle_RTLS_LOCK,
+                        "X-RTLS-CELL": self._handle_RTLS_CELL,
+                        "X-RTLS-SURVEY": self._handle_RTLS_SURVEY,
                     }
                 ):
                     await self._run_protocol_loop(protocol, sock, logger)
         finally:
-            self._nursery = None
-            self._sock = None
-            if self._adv_sock is not None:
-                self._adv_sock.close()
-                self._adv_sock = None
-            self._adv.clear()
-            self._sleeping.clear()
-            self._sleep_pins.clear()
-            self._mavlink_api = None
-            self._fc_claims.clear()
-            self._uav_map.clear()
-            self._beacon_api = None
-            self._clear_anchor_beacons()
+            sock.close()
+            self._forget_run_state()
+
+    def _forget_run_state(self) -> None:
+        """What a stopped extension keeps of no device."""
+        self._nursery = None
+        self._sock = None
+        self._survey = Survey(self, self._survey.revision + 1)
+        self._uptime_ms.clear()
+        self._lost.clear()
+        self._retained_params.clear()
+        self._sleeping.clear()
+        self._sleep_pins.clear()
+        self._anchor_tables.clear()
+        self._location_asked.clear()
+        self._mavlink_api = None
+        self._fc_claims.clear()
+        self._uav_map.clear()
+        self._beacon_api = None
+        self._clear_anchor_beacons()
 
     async def _run_protocol_loop(self, protocol, sock, logger) -> None:
         while True:
@@ -489,9 +499,7 @@ class RtlsExtension(Extension):
             for payload, address in protocol.poll(now):
                 await self._send(payload, address)
 
-            for event in protocol.expire(now):
-                logger.warning(f"rtls: device sysid {event.system_id} lost")
-                self._handle_lost(event)
+            await self._process_expiry(now, logger)
 
             # re-resolve each tag's flight-controller claim against the known
             # UAVs; a change pushes the (throttled) device list
@@ -534,90 +542,33 @@ class RtlsExtension(Extension):
         except OSError:
             pass
 
-    async def _run_advertisement_loop(self, sock) -> None:
-        """Consumes the firmware's autonomous state advertisements
-        (one datagram per board every ADV_PERIOD_S, plus a burst on DHCP
-        bind) so presence tracking works without probing the boards."""
-        while True:
-            try:
-                data, address = await sock.recvfrom(2048)
-            except OSError:
-                await trio.sleep(1)
-                continue
-            await self._process_advertisement(data, address, time.monotonic())
-
-    async def _process_advertisement(
-        self, data: bytes, address: tuple[str, int], now: float
-    ) -> None:
-        """One datagram from the advertisement socket: parse it, cache the
-        enrichment (firmware version / role / uptime), then feed the
-        SANITIZED frames through the same protocol seam as a
-        management-channel datagram — the advertisement is HEARTBEAT +
-        SYSTEM_TIME + PARAM_EXT_VALUE frames by design, so discovery,
-        liveness refresh, the param cache and the X-RTLS-INF gained/lost
-        broadcasts behave exactly as for active discovery. The datagram's
-        source PORT is a throwaway sender the firmware never reads from;
-        the device is recorded at (source IP, management port) instead.
-
-        Only the advertiser's own validated frames reach the protocol
-        (see :func:`_sanitized_advertisement_frames`): the raw datagram
-        must never touch the protocol's shared parser."""
-        if self._parse_advertisement is None or self._protocol is None:
-            return
-        try:
-            advertisement = self._parse_advertisement(
-                data, address, management_port=self._management_port
-            )
-        except Exception:
-            # the port is open to the world; a garbage datagram must not
-            # take the listener down
-            return
-        if advertisement is None:
-            return
-        mgmt_address = advertisement.address
-        if mgmt_address is None:
-            return
-        entry: dict[str, Any] = {}
-        if advertisement.firmware_version is not None:
-            entry["firmwareVersion"] = advertisement.firmware_version
-        kind = getattr(advertisement, "kind", None)
-        if kind is not None:
-            entry["role"] = kind
-        if advertisement.uptime_ms is not None:
-            entry["uptimeMs"] = int(advertisement.uptime_ms)
-        self._adv[advertisement.system_id] = entry
-        frames = _sanitized_advertisement_frames(data, advertisement.system_id)
-        if frames:
-            await self._process_datagram(frames, tuple(mgmt_address), now)
-
     async def _process_datagram(
         self, data: bytes, address: tuple[str, int], now: float
     ) -> None:
         if self._protocol is None:
             return
         self._scan_pos_debug(data, now)
-        if self._passive:
-            # In passive mode the boards are probed only every
-            # hello_interval, so ANY inbound datagram from a device counts
-            # as proof of life — content-independent, because real
-            # firmware datagrams exist that yield no protocol event at all
-            # (the pn/pe/pd position stats and SYSTEM_TIME are dropped by
-            # the pinned SDK, which itself refreshes liveness on
-            # heartbeats only), and without this a board whose heartbeats
-            # are lost to a contended AP would flap on the slow hello
-            # cadence. Attribution is by the MAVLink header system id,
-            # NOT by source address: bench DHCP reassigns IPs across
-            # power cycles, and an address-keyed refresh would keep a
-            # ghost device alive forever on its successor's traffic. The
-            # source IP is only a guard — on a mismatch (the device
-            # moved) nothing is refreshed here and the normal heartbeat
-            # seam migrates the recorded address instead.
-            for system_id in _datagram_system_ids(data):
-                device = self._protocol.devices.get(system_id)
-                if device is not None and device.address[0] == address[0]:
-                    device.last_seen = max(device.last_seen, now)
-        for event in self._protocol.feed(data, address, now):
+        events = self._protocol.feed(data, address, now)
+        # A device's whole health report arrives as one datagram, one
+        # NAMED_VALUE_FLOAT per stat, and every stats event carries the SDK's
+        # accumulated snapshot: the device's last one is the full report, so
+        # the earlier ones are neither handled nor dispatched.
+        last_stats = {e.system_id: e for e in events if e.kind == "stats"}
+        for event in events:
+            if event.kind == "stats" and last_stats[event.system_id] is not event:
+                continue
+            if event.kind in _LIVE_ONLY_EVENTS and event.system_id in self._lost:
+                # a lost device's late datagram: its retained snapshot stays
+                # as it was until a heartbeat rediscovers it
+                continue
             if event.kind == "discovered":
+                # a lost device that returns is the same entry, live again,
+                # named from what it reported before until its dump lands
+                lost = self._lost.pop(event.system_id, None)
+                if lost is not None:
+                    self._retained_params[event.system_id] = _decoded_device_params(
+                        lost
+                    )
                 if self.log:
                     self.log.info(
                         f"rtls: device sysid {event.system_id} discovered "
@@ -650,16 +601,19 @@ class RtlsExtension(Extension):
                 request = self._protocol.request_param_list(event.system_id)
                 if request is not None:
                     await self._send(*request)
+                self._sync_anchor_beacons()
                 # push the new device list so clients that only listen (the
                 # GUI queries X-RTLS-INF once) see the device appear
                 await self._on_inf_change(now)
             elif event.kind == "heartbeat":
-                # heartbeats (including the sanitized state advertisements)
-                # re-latch the device's sleep state; a flip must reach
+                # heartbeats re-latch the device's sleep state; a flip must reach
                 # clients now, not on the 10 s slow INF refresh
                 await self._track_sleeping(
                     event.system_id, event.data.get("sleeping"), now
                 )
+            elif event.kind == "uptime":
+                if event.system_id in self._protocol.devices:
+                    self._uptime_ms[event.system_id] = int(event.data["uptime_ms"])
             elif event.kind == "stats":
                 # health telemetry arrives unsolicited; cache the latest
                 # snapshot and broadcast it (throttled) so live GCS clients
@@ -671,14 +625,25 @@ class RtlsExtension(Extension):
                 # from the wire name); cache it per peer with a harvest stamp so
                 # X-RTLS-INF can report its age.
                 self._on_twr(event.system_id, event.data, now)
+            elif event.kind == "twr_summary":
+                self._on_twr_summary(event.system_id, event.data, now)
+            elif event.kind == "lane_gap" and self.log:
+                # the log file is the record that places a stall in time
+                # after a bench day or a show
+                self.log.warning(
+                    f"rtls: {self._device_role(event.system_id) or 'device'} "
+                    f"sysid {event.system_id}: {event.data['lane']} lane "
+                    f"stalled for {event.data['gapMs']:.0f} ms, reported at "
+                    f"uptime {event.data['timeBootMs'] / 1000:.1f} s"
+                )
             elif event.kind == "param_value":
-                # a freshly learned parameter may complete a tag's cell or
-                # change an anchor's MAC/role; resync the anchor beacons
-                self._sync_anchor_beacons_for_system(event.system_id)
-                self._refresh_anchor_cells()
+                # a freshly learned parameter may be an anchor's position,
+                # its MAC or role, or the origin a tag holds
+                self._on_param_cached(event.data["name"])
                 # a reply to a refill round may have just plugged the last
                 # hole: finish promptly instead of on the next poll round
                 self._check_refill_completion(event.system_id)
+                self._release_retained_params(event.system_id)
             self._dispatch_event(event)
 
     def _on_twr(self, system_id: int, data: dict[str, Any], now: float) -> None:
@@ -693,6 +658,14 @@ class RtlsExtension(Extension):
             float(distance_m),
             now,
         )
+
+    def _on_twr_summary(self, system_id: int, data: dict[str, Any], now: float) -> None:
+        """Cache the spread (MAD) and sample count of one complete TWR
+        summary generation; the generation replaces the previous one."""
+        self._twr_summary[system_id] = {
+            int(entry["peerMac"]): (float(entry["madM"]), int(entry["count"]), now)
+            for entry in data.get("ranges", ())
+        }
 
     async def _track_sleeping(
         self, system_id: int, sleeping: Optional[bool], now: float
@@ -846,8 +819,14 @@ class RtlsExtension(Extension):
         param_type: Any = None,
         *,
         timeout: float = DEFAULT_PARAM_TIMEOUT,
+        exact: bool = False,
+        resend_after: float | None = None,
     ) -> dict[str, Any]:
         """Writes a single parameter and waits for the device-side ack.
+        With ``exact``, an accepted ack of another value is taken for a late
+        ack of an earlier write and skipped. With ``resend_after``, the write
+        is sent again every so many seconds while no ack comes, which only a
+        write that may arrive twice allows.
         Returns ``{"value", "type", "result", "accepted"}`` where
         ``value`` is the value *acknowledged by the device* (decoded) and
         ``result`` is the raw PARAM_ACK code.
@@ -855,7 +834,10 @@ class RtlsExtension(Extension):
         The parameter type may be omitted if it is already known from an
         earlier parameter listing (devices are listed automatically on
         discovery). Raises KeyError for unknown devices, ValueError if
-        the type cannot be determined and trio.TooSlowError on timeout."""
+        the type cannot be determined and trio.TooSlowError on timeout,
+        which also bounds the wait behind an earlier write of the same
+        parameter: a write still queued when it expires is never sent."""
+        deadline = trio.current_time() + timeout
         protocol = self._require_protocol()
         device = protocol.devices.get(system_id)
         if device is None:
@@ -884,6 +866,12 @@ class RtlsExtension(Extension):
                     continue
                 if event.data["result"] == PARAM_ACK_IN_PROGRESS:
                     continue  # final ack still to come
+                if (
+                    exact
+                    and event.data["result"] == PARAM_ACK_ACCEPTED
+                    and decode_param_value(event.data["value"], param_type) != value
+                ):
+                    continue  # an earlier write's late ack
                 return event
 
         # Serialize writes of the same parameter of the same device:
@@ -895,7 +883,9 @@ class RtlsExtension(Extension):
         key = (system_id, name)
         lock = self._param_write_locks.setdefault(key, trio.Lock())
         try:
-            async with lock:
+            with trio.fail_at(deadline):
+                await lock.acquire()
+            try:
                 # re-resolve the device: while this write queued behind
                 # the lock, the device may have been lost and
                 # rediscovered under the same system id — mirroring the
@@ -908,11 +898,16 @@ class RtlsExtension(Extension):
                     request = protocol.set_param(system_id, name, encoded, param_type)
                     if request is None:
                         raise KeyError(system_id)
-                    await self._send(*request)
+
+                    async def send_until_acked():
+                        while True:
+                            await self._send(*request)
+                            with trio.move_on_after(resend_after or math.inf):
+                                return await wait_for_final_ack(events)
 
                     try:
-                        with trio.fail_after(timeout):
-                            event = await wait_for_final_ack(events)
+                        with trio.fail_at(deadline):
+                            event = await send_until_acked()
                     except trio.TooSlowError:
                         # keep holding the lock through a short drain:
                         # a LATE final ack caught here is adopted as
@@ -938,16 +933,15 @@ class RtlsExtension(Extension):
                         if live is not None:
                             live.params[name] = event.data["value"]
                             live.param_types[name] = param_type
-                            self._sync_anchor_beacons(
-                                live, _decoded_device_params(live)
-                            )
-                            self._refresh_anchor_cells()
+                            self._on_param_cached(name)
                     return {
                         "value": decode_param_value(event.data["value"], param_type),
                         "type": param_type_to_name(param_type),
                         "result": result,
                         "accepted": result == PARAM_ACK_ACCEPTED,
                     }
+            finally:
+                lock.release()
         finally:
             # prune the lock once nobody holds or awaits it: parameter
             # names are client-supplied, so keeping every (device, name)
@@ -969,20 +963,90 @@ class RtlsExtension(Extension):
         sleeping: bool,
         *,
         settle: float = DEFAULT_SLEEP_SETTLE,
-        timeout: float = DEFAULT_PARAM_TIMEOUT,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Puts a device to sleep (``sleeping=True``) or wakes it, and
-        verifies the outcome. Sleep is commanded through the ``SLEEP``
-        parameter; the firmware refuses the request while its flight
-        controller is armed (or not confirmed disarmed, in strict gate
-        mode) by flipping the parameter back to 0 shortly after the ack,
-        so a sleep request is read back after ``settle`` seconds.
+        """Puts a device to sleep (``sleeping=True``) or wakes it through
+        the ``SLEEP`` parameter: a tag as :meth:`_set_tag_sleep` describes,
+        verified; an anchor as :func:`.anchor_sleep.set_anchor_sleep` does,
+        answered by the write's acknowledgement. ``timeout`` defaults per
+        role. A device whose role cannot be established is not
+        commanded.
 
         Returns ``{"requested", "accepted", "sleeping", "detail"}``.
         Raises KeyError for unknown devices and trio.TooSlowError on
-        timeout. Note that on hardware a woken device reboots shortly
-        after the ack (to re-initialize the power-cycled UWB module) and
-        drops off the network for a few seconds."""
+        timeout."""
+        if self._survey.involves(system_id):
+            return sleep_error(sleeping, "A survey is running")
+        role = await self._command_role(system_id, timeout)
+        if role is None:
+            return sleep_error(
+                sleeping,
+                f"Device {system_id}: role unknown (UWB_ROLE not read); not commanded",
+            )
+        if role in ANCHOR_ROLES:
+            result = await set_anchor_sleep(
+                self,
+                system_id,
+                sleeping,
+                timeout=ANCHOR_WRITE_TIMEOUT if timeout is None else timeout,
+            )
+            return {**result, **self._refusal_detail(system_id, result["accepted"])}
+        return await self._set_tag_sleep(
+            system_id,
+            sleeping,
+            settle=settle,
+            timeout=DEFAULT_SLEEP_TIMEOUT if timeout is None else timeout,
+        )
+
+    async def _command_role(self, system_id: int, timeout: float | None) -> str | None:
+        """A live device's role for a command: its cached ``UWB_ROLE``, a
+        complete snapshot without one (a legacy tag), or a fresh read within
+        the request's deadline; None when none of them gives it. Never the
+        role retained from before a loss.
+
+        Raises KeyError when the device is not live."""
+        device = self._require_protocol().devices.get(system_id)
+        if device is None:
+            raise KeyError(system_id)
+        role = role_from_params(_decoded_device_params(device, ("UWB_ROLE",)))
+        if role is not None:
+            return role
+        if lacks_param(device, "UWB_ROLE"):
+            return "tag"
+        read_timeout = min(timeout or DEFAULT_PARAM_TIMEOUT, DEFAULT_PARAM_TIMEOUT)
+        try:
+            result = await self.get_param(system_id, "UWB_ROLE", timeout=read_timeout)
+        except trio.TooSlowError:
+            return None
+        return role_from_params({"UWB_ROLE": result["value"]})
+
+    def _fresh_stats(self, system_id: int) -> dict[str, Any] | None:
+        """A device's stats snapshot unless it is stale (kept from before a
+        loss, or from a stream that went silent)."""
+        stats = self._stats.get(system_id)
+        return None if stats is None or stats.get("stale") else stats
+
+    def _power_state(self, system_id: int) -> str | None:
+        """A device's current ``powerState`` from its fresh stats; None
+        without one (firmware without ``pwrst``, or a stale snapshot)."""
+        state = (self._fresh_stats(system_id) or {}).get("powerState")
+        return None if state in (None, "unknown") else state
+
+    async def _set_tag_sleep(
+        self,
+        system_id: int,
+        sleeping: bool,
+        *,
+        settle: float,
+        timeout: float,
+    ) -> dict[str, Any]:
+        """Puts a tag to sleep or wakes it. The firmware refuses a sleep
+        request while its flight controller is armed (or not confirmed
+        disarmed, in strict gate mode) by flipping the parameter back to 0
+        shortly after the ack, so a sleep request is read back after
+        ``settle`` seconds. On hardware a woken tag reboots shortly after
+        the ack (to re-initialize the power-cycled UWB module) and drops
+        off the network for a few seconds."""
         request = 1 if sleeping else 0
         # `timeout` bounds the whole transaction (write + settle + readback),
         # not each parameter operation separately, so a caller's deadline
@@ -1068,23 +1132,37 @@ class RtlsExtension(Extension):
                 "image-pinned — OTA the matching artifact)"
             )
 
-    async def start_ota(self, system_id: int, image_path: str) -> dict[str, Any]:
+    async def start_ota(
+        self, system_id: int, image_path: str, *, role: str | None = None
+    ) -> dict[str, Any]:
         """Starts an OTA upgrade for a device in the background; returns
-        a snapshot of the newly created job record.
+        a snapshot of the newly created job record, which carries the
+        image's ``species`` and where it was established
+        (``speciesSource``).
 
-        Raises KeyError for unknown devices and RuntimeError if an OTA
-        job is already running for the device or the extension is not
-        running."""
-        protocol = self._require_protocol()
-        device = protocol.devices.get(system_id)
-        if device is None:
+        The uploaded image is confirmed (permanent), and a wrong-species
+        image strips the device of its function, so the device's UWB_ROLE
+        must match the image's species: from the image's build receipt, or,
+        for an image without one, the ``role`` the caller declares. An image
+        with neither is refused.
+
+        Raises KeyError for unknown devices, ValueError for a refused image,
+        trio.TooSlowError when the role read times out, and RuntimeError if
+        an OTA job is already running for the device or the extension is
+        not running."""
+        if system_id not in self._require_protocol().devices:
             raise KeyError(system_id)
-
-        job = self._ota_jobs.get(system_id)
-        if job is not None and job["status"] == "running":
-            raise RuntimeError(f"OTA already in progress for device {system_id}")
-        if self._nursery is None:
-            raise RuntimeError("extension is not running")
+        if self._survey.involves(system_id):
+            raise RuntimeError("A survey is running")
+        species, source = _image_species(image_path, role)
+        if species is None:
+            raise ValueError(
+                "the image has no build receipt and no declared role; build "
+                "it with rtls-link-zephyr scripts/build.sh (refusing a "
+                "permanent upload of an unchecked image)"
+            )
+        await self.verify_species(system_id, species)
+        device, nursery = self._require_ota_slot(system_id)
 
         job = {
             "id": system_id,
@@ -1093,10 +1171,25 @@ class RtlsExtension(Extension):
             "progress": 0.0,
             "version": None,
             "error": None,
+            "species": species,
+            "speciesSource": source,
         }
         self._ota_jobs[system_id] = job
-        self._nursery.start_soon(self._run_ota, device.address[0], image_path, job)
+        nursery.start_soon(self._run_ota, device.address[0], image_path, job)
         return dict(job)
+
+    def _require_ota_slot(self, system_id: int) -> tuple[RtlsDevice, trio.Nursery]:
+        """The live device and the nursery to run its job, when an OTA job
+        may start for it now."""
+        device = self._require_protocol().devices.get(system_id)
+        if device is None:
+            raise KeyError(system_id)
+        job = self._ota_jobs.get(system_id)
+        if job is not None and job["status"] == "running":
+            raise RuntimeError(f"OTA already in progress for device {system_id}")
+        if self._nursery is None:
+            raise RuntimeError("extension is not running")
+        return device, self._nursery
 
     async def _run_ota(
         self, address: str, image_path: str, job: dict[str, Any]
@@ -1132,8 +1225,9 @@ class RtlsExtension(Extension):
                 nursery.cancel_scope.cancel()
 
         if error is not None:
+            locked = locked_detail(self, job["id"])
             job["status"] = "error"
-            job["error"] = error
+            job["error"] = error if locked is None else f"{locked} ({error})"
             if self.log:
                 self.log.warning(f"rtls: OTA for sysid {job['id']} failed: {error}")
         else:
@@ -1160,7 +1254,9 @@ class RtlsExtension(Extension):
         broadcast it to clients, throttled to at most one per
         ``STATS_INTERVAL`` per device.
 
-        The firmware emits one NAMED_VALUE_FLOAT per stat, so the SDK's
+        The firmware emits one NAMED_VALUE_FLOAT per stat, all of a report in
+        one datagram, and :meth:`_process_datagram` hands over only the last
+        stats event of a datagram, so this runs once per report. The SDK's
         accumulated ``data`` is only complete once a full cycle has arrived.
         We cache every update (so the X-RTLS-STATS query always has the
         latest), but only broadcast once the full stat set is present --
@@ -1171,27 +1267,114 @@ class RtlsExtension(Extension):
         a complete update that lands inside the window is only cached here --
         the periodic flush in :meth:`_run_protocol_loop` pushes the latest
         snapshot once the window elapses, so newer values are never dropped."""
-        self._stats[system_id] = _stats_json(system_id, data)
+        role = self._device_role(system_id)
+        body = _stats_json(system_id, data, role)
+        temperatures = self._imu_temperatures(system_id)
+        if temperatures:
+            # The drone's own telemetry rides its tag's snapshot so that one
+            # row shows the whole pre-show health of a drone
+            body["imuTemperaturesC"] = temperatures
+        table = self._anchor_table_json(system_id, data)
+        if table is not None:
+            body["anchorTable"] = table
+        previous = self._stats.get(system_id) or {}
+        self._survey.keep_session(system_id, body, previous)
+        # anchorLock and cellSettings follow the lock, cellcfg and txgain stats;
+        # an anchor's INF sleeping follows its powerState (standby <-> asleep
+        # keeps the same heartbeat)
+        if (
+            any(
+                body.get(key) != previous.get(key)
+                for key in ("locked", "cellConfig", "txGain")
+            )
+            or (body.get("powerState") == "asleep")
+            != (previous.get("powerState") == "asleep")
+            or survey_inputs(body) != survey_inputs(previous)
+        ):
+            self._inf_pending = True
+        self._stats[system_id] = body
         self._stats_at[system_id] = now
-        # the show-clock pin rides the same stats feed: fresh cluster time
-        # (clkok) mints/verifies the pin and unpinned devices get a push
-        if self._show_clock is not None and self._nursery is not None:
-            self._show_clock.on_stats(system_id, data, self._nursery)
-        # STATS_FIELDS is the SDK's required legacy set; newer stats (``slp``
-        # sleep state, ``vbat`` battery voltage, the cluster clock) are optional
-        # and must not gate the broadcast, or firmware without them would never
-        # get a health snapshot out.
-        if not all(field in data for field in STATS_FIELDS):
+        self._survey.on_stats(system_id, body)
+        self._cluster_clock.on_stats(system_id, data)
+        if _is_anchor_stats(role):
+            await self._follow_advertised_survey(system_id, data, now)
+        # STATS_FIELDS is the SDK's required legacy set of a tag; newer stats
+        # (``slp`` sleep state, ``vbat`` battery voltage, the cluster clock)
+        # are optional and must not gate the broadcast, or firmware without
+        # them would never get a health snapshot out. Anchors send none of
+        # the set, so their reports are not gated at all.
+        if not _is_anchor_stats(role) and not all(
+            field in data for field in STATS_FIELDS
+        ):
             return
         last = self._last_stats_broadcast.get(system_id)
         if last is not None and now - last < STATS_INTERVAL:
             return
         await self._broadcast_stats(system_id, now)
 
+    def _anchor_table_json(
+        self, system_id: int, data: dict[str, Any]
+    ) -> list[dict[str, Any]] | None:
+        """A tag's anchor table after the ``antbl`` of this report, each
+        anchor with the system ID of the device that has its MAC (null while
+        no known anchor has); None while the tag reports no table."""
+        value = _finite_stat(data, TABLE_STAT)
+        if value is None:
+            self._anchor_tables.pop(system_id, None)
+            return None
+        table = self._anchor_tables.setdefault(system_id, AnchorTable())
+        table.report(value, _finite_stat(data, "anexc"))
+        system_ids = self._anchor_system_ids()
+        return [
+            {
+                "row": entry.row,
+                "mac": entry.mac,
+                "state": entry.state,
+                "systemId": system_ids.get(entry.mac),
+            }
+            for entry in table.entries
+        ]
+
+    async def _follow_advertised_survey(
+        self, system_id: int, data: dict[str, Any], now: float
+    ) -> None:
+        """Reads an anchor's ``UWB_LOC`` again while the survey ID it
+        advertises is not the cached one: its position was written past this
+        server, or the read of it was lost. At once for an ID not asked for
+        yet, then every ``LOCATION_READ_INTERVAL``."""
+        advertised = _finite_stat(data, "sid")
+        device = self._protocol.devices.get(system_id) if self._protocol else None
+        if advertised is None or advertised < 0 or device is None:
+            return
+        stored = stored_location(device)
+        cached = 0 if stored is None else stored.location.survey_id
+        asked_for, asked_at = self._location_asked.get(system_id, (None, 0.0))
+        if advertised == cached:
+            self._location_asked.pop(system_id, None)
+        elif asked_for != advertised or now - asked_at >= LOCATION_READ_INTERVAL:
+            self._location_asked[system_id] = (advertised, now)
+            request = self._require_protocol().request_param_read(
+                system_id, anchor_location.PARAM
+            )
+            if request is not None:
+                await self._send(*request)
+
     async def _flush_pending_stats(self, now: float) -> None:
         """Broadcast any cached stats snapshot that is newer than the last
-        one sent and whose throttle window has elapsed (trailing edge)."""
+        one sent and whose throttle window has elapsed (trailing edge). A
+        snapshot not refreshed within STATS_STALE_AFTER is marked stale
+        first, so the push tells clients the stream went silent."""
         for system_id, stats in list(self._stats.items()):
+            harvested = self._stats_at.get(system_id)
+            if (
+                not stats.get("stale")
+                and harvested is not None
+                and now - harvested > STATS_STALE_AFTER
+            ):
+                stats = self._stats[system_id] = {**stats, "stale": True}
+                self._anchor_tables.pop(system_id, None)
+                # a silent tag no longer says which anchors it leaves out
+                self._inf_pending = True
             if stats == self._last_stats_sent.get(system_id):
                 continue
             last = self._last_stats_broadcast.get(system_id)
@@ -1329,30 +1512,57 @@ class RtlsExtension(Extension):
         self._last_pos_broadcast.pop(system_id, None)
         self._last_pos_sent.pop(system_id, None)
 
-    def _handle_lost(self, event: ProtocolEvent) -> None:
-        """React to a device-``lost`` event: drop its cached stats so the
-        X-RTLS-STATS query stops reporting it (mirroring X-RTLS-INF), drop its
-        TWR telemetry, re-home any cell it sourced, then forward the event to
-        subscribers. Also marks the device list dirty; the periodic flush in
-        the protocol loop broadcasts the updated X-RTLS-INF (this handler is
-        synchronous, so it cannot broadcast itself)."""
-        self._prune_stats(event.system_id)
+    def _expire_devices(self, now: float) -> list[ProtocolEvent]:
+        """Expire the devices that went silent past their timeout, keeping
+        each one's last state (see :meth:`_handle_lost`); returns the
+        ``lost`` events."""
+        protocol = self._require_protocol()
+        known = dict(protocol.devices)
+        events = protocol.expire(now)
+        for event in events:
+            if event.kind == "lost":
+                self._handle_lost(event, known.get(event.system_id))
+        return events
+
+    async def _process_expiry(self, now: float, logger) -> None:
+        """The protocol loop's expiry pass: the lost devices are logged."""
+        for event in self._expire_devices(now):
+            if event.kind == "lost":
+                logger.warning(f"rtls: device sysid {event.system_id} lost")
+
+    def _handle_lost(
+        self, event: ProtocolEvent, device: RtlsDevice | None = None
+    ) -> None:
+        """React to a device-``lost`` event: keep the device as last seen
+        (listed offline in X-RTLS-INF) with its last stats marked stale, drop
+        the live-only state (TWR telemetry, position stream, uptime, sleep
+        latch, anchor table), then forward the event to subscribers. Also
+        marks the device list dirty; the periodic flush in the protocol loop
+        broadcasts the updated X-RTLS-INF and the stale stats (this handler
+        is synchronous, so it cannot broadcast itself)."""
+        if device is not None:
+            self._lost[event.system_id] = device
+        stats = self._stats.get(event.system_id)
+        if stats is not None:
+            self._stats[event.system_id] = {**stats, "stale": True}
+        self._anchor_tables.pop(event.system_id, None)
+        self._location_asked.pop(event.system_id, None)
+        self._survey.on_lost(event.system_id)
         self._prune_pos(event.system_id)
         self._refill.pop(event.system_id, None)
         self._twr.pop(event.system_id, None)
-        self._adv.pop(event.system_id, None)
+        self._twr_summary.pop(event.system_id, None)
+        self._uptime_ms.pop(event.system_id, None)
         self._sleeping.pop(event.system_id, None)
         # _sleep_pins deliberately survives loss: a woken device reboots off
         # the network (lost + rediscovered) inside its pin window
-        if self._show_clock is not None:
-            self._show_clock.forget_device(event.system_id)
-        self._drop_anchor_cells_for_source(event.system_id)
-        self._refresh_anchor_cells()
+        self._cluster_clock.forget_device(event.system_id)
+        self._sync_anchor_beacons()
         self._inf_pending = True
         self._dispatch_event(event)
 
     def _prune_stats(self, system_id: int) -> None:
-        """Drop all cached stats state for a device (e.g. on ``lost``)."""
+        """Drop all cached stats state for a device (when it is forgotten)."""
         self._stats.pop(system_id, None)
         self._stats_at.pop(system_id, None)
         self._last_stats_broadcast.pop(system_id, None)
@@ -1399,7 +1609,7 @@ class RtlsExtension(Extension):
             last is not None
             and now - last >= INF_REFRESH_INTERVAL
             and self._protocol is not None
-            and self._protocol.devices
+            and (self._protocol.devices or self._lost)
         ):
             await self._broadcast_inf(now)
 
@@ -1413,12 +1623,7 @@ class RtlsExtension(Extension):
             self._warn_no_app()
             return
         hub = self.app.message_hub
-        body = {
-            "type": "X-RTLS-INF",
-            "status": self._inf_status(now),
-            "anchors": self._site_anchors(),
-        }
-        await hub.broadcast_message(hub.create_notification(body))
+        await hub.broadcast_message(hub.create_notification(self._inf_body(now)))
 
     # ---- tag<->drone association ----
 
@@ -1435,6 +1640,19 @@ class RtlsExtension(Extension):
         except Exception:
             return {}
 
+    def _imu_temperatures(self, system_id: int) -> list[float | None]:
+        """The IMU temperatures of the drone a device belongs to, from the
+        mavlink extension's API (empty without a paired drone, a reading or
+        the extension). Tests override this seam."""
+        uav_id = self._uav_map.get(system_id)
+        api = self._mavlink_api
+        if uav_id is None or api is None or not getattr(api, "loaded", False):
+            return []
+        try:
+            return api.get_imu_temperatures(uav_id)
+        except Exception:
+            return []
+
     def _associations(self) -> tuple[dict[int, FlightController], dict[int, str]]:
         """Each device's flight-controller claim (see :mod:`.fc_identity`)
         and the server UAV that claim names."""
@@ -1443,8 +1661,7 @@ class RtlsExtension(Extension):
             {
                 device.system_id: (
                     _decoded_device_params(device, ("FC_SYS_ID", "FC_STATE")),
-                    bool(getattr(device, "sleeping", False))
-                    or not self._sleep_state_known(device),
+                    bool(getattr(device, "sleeping", False)),
                 )
                 for device in devices.values()
             }
@@ -1477,11 +1694,10 @@ class RtlsExtension(Extension):
         dump loses datagrams; without this a device keeps a generic name
         and missing anchor beacons until it reboots).
 
-        Rounds are paced by the refill interval (the hello cadence in
-        passive mode) and capped at ``REFILL_MAX_ATTEMPTS``; a device
-        whose snapshot is complete — including the complete-but-unmatched
-        anchor case — sheds its refill entry and is never polled again
-        until rediscovery."""
+        Rounds are paced by the refill interval and capped at
+        ``REFILL_MAX_ATTEMPTS``; a device whose snapshot is complete —
+        including the complete-but-unmatched anchor case — sheds its
+        refill entry and is never polled again until rediscovery."""
         if self._protocol is None or not self._refill:
             return
         for system_id, state in list(self._refill.items()):
@@ -1579,19 +1795,14 @@ class RtlsExtension(Extension):
 
     def _missing_identity_params(self, device) -> list[str]:
         """The role-relevant identity params missing from a device's
-        snapshot (see :func:`_missing_identity_param_names`); the role is
-        resolved like :meth:`_device_json` does, preferring the fresher
-        state advertisement over the param cache."""
+        snapshot (see :func:`_missing_identity_param_names`)."""
         if device.param_count is not None and len(device.params) >= device.param_count:
             # the snapshot is count-complete, so the dump lost nothing:
             # an identity param absent from it is genuinely absent on the
             # device and must not be re-polled
             return []
         params = _decoded_device_params(device)
-        role = self._adv.get(device.system_id, {}).get("role") or role_from_params(
-            params
-        )
-        return _missing_identity_param_names(params, role)
+        return _missing_identity_param_names(params, role_from_params(params))
 
     # ---- client message handlers ----
 
@@ -1599,12 +1810,7 @@ class RtlsExtension(Extension):
         self, message: "FlockwaveMessage", sender: "Client", hub: "MessageHub"
     ):
         return hub.create_response_or_notification(
-            body={
-                "type": "X-RTLS-INF",
-                "status": self._inf_status(time.monotonic()),
-                "anchors": self._site_anchors(),
-            },
-            in_response_to=message,
+            body=self._inf_body(time.monotonic()), in_response_to=message
         )
 
     async def _handle_RTLS_PARAM_LIST(
@@ -1619,7 +1825,7 @@ class RtlsExtension(Extension):
         try:
             params = await self.get_param_list(system_id, timeout=timeout)
         except KeyError:
-            return hub.reject(message, reason=f"No such device: {system_id}")
+            return hub.reject(message, reason=self._no_device(system_id))
         except trio.TooSlowError:
             return hub.reject(
                 message,
@@ -1649,7 +1855,7 @@ class RtlsExtension(Extension):
         try:
             result = await self.get_param(system_id, name, timeout=timeout)
         except KeyError:
-            return hub.reject(message, reason=f"No such device: {system_id}")
+            return hub.reject(message, reason=self._no_device(system_id))
         except trio.TooSlowError:
             return hub.reject(
                 message,
@@ -1682,13 +1888,20 @@ class RtlsExtension(Extension):
             return hub.reject(message, reason="Missing parameter value")
         value = message.body["value"]
         param_type = message.body.get("paramType")
+        if name == SLEEP_PARAM and (isinstance(value, bool) or value not in (0, 1)):
+            # an anchor reads 2 in a standby it is not asleep in: a state,
+            # not a remote command (wake and sleep are 0 and 1)
+            return hub.reject(
+                message,
+                reason=f"{SLEEP_PARAM} accepts 0 (awake) or 1 (asleep) remotely",
+            )
 
         try:
             result = await self.set_param(
                 system_id, name, value, param_type, timeout=timeout
             )
         except KeyError:
-            return hub.reject(message, reason=f"No such device: {system_id}")
+            return hub.reject(message, reason=self._no_device(system_id))
         except ValueError as ex:
             return hub.reject(message, reason=str(ex))
         except trio.TooSlowError:
@@ -1707,6 +1920,7 @@ class RtlsExtension(Extension):
                 "paramType": result["type"],
                 "result": result["result"],
                 "accepted": result["accepted"],
+                **self._refusal_detail(system_id, result["accepted"]),
             },
             in_response_to=message,
         )
@@ -1739,7 +1953,13 @@ class RtlsExtension(Extension):
         if not isinstance(sleeping, bool):
             return hub.reject(message, reason="Missing 'sleeping' boolean")
         try:
-            timeout = _get_timeout(message, DEFAULT_SLEEP_TIMEOUT)
+            # without one, the deadline is the role's: an anchor's is the
+            # write's ack, a tag's a parameter write and readback
+            timeout = (
+                _get_timeout(message, DEFAULT_SLEEP_TIMEOUT)
+                if "timeout" in body
+                else None
+            )
         except ValueError as ex:
             return hub.reject(message, reason=str(ex))
 
@@ -1752,17 +1972,17 @@ class RtlsExtension(Extension):
                     system_id, sleeping, timeout=timeout
                 )
             except KeyError:
-                results[key] = _sleep_error(sleeping, f"No such device: {system_id}")
+                results[key] = sleep_error(sleeping, self._no_device(system_id))
             except ValueError as ex:
-                results[key] = _sleep_error(sleeping, str(ex))
+                results[key] = sleep_error(sleeping, str(ex))
             except trio.TooSlowError:
-                results[key] = _sleep_error(
+                results[key] = sleep_error(
                     sleeping,
                     f"Timeout while waiting for device {system_id}",
                 )
             except Exception as ex:  # noqa: BLE001
                 # never let one device's failure cancel the siblings
-                results[key] = _sleep_error(sleeping, str(ex))
+                results[key] = sleep_error(sleeping, str(ex))
 
         # one request per device, concurrently: the sleep verification
         # includes a settle delay, so a serial loop over a fleet would
@@ -1809,35 +2029,23 @@ class RtlsExtension(Extension):
         if not os.path.isfile(image):
             return hub.reject(message, reason=f"No such image file: {image}")
 
-        # Optional species guardrail: the client declares which role the
-        # artifact was built for and the server verifies the device
-        # against it before uploading (the tag/anchor split made the
-        # role image-pinned).
         role = message.body.get("role")
-        if role is not None:
-            if role not in ("tag", "anchor"):
-                return hub.reject(
-                    message, reason=f"Invalid role: {role!r} (expected tag or anchor)"
-                )
-            try:
-                await self.verify_species(system_id, role)
-            except KeyError:
-                return hub.reject(message, reason=f"No such device: {system_id}")
-            except ValueError as ex:
-                return hub.reject(message, reason=str(ex))
-            except trio.TooSlowError:
-                return hub.reject(
-                    message,
-                    reason=f"Timeout while reading UWB_ROLE of device "
-                    f"{system_id} for the species check",
-                )
-
+        if role is not None and role not in ("tag", "anchor"):
+            return hub.reject(
+                message, reason=f"Invalid role: {role!r} (expected tag or anchor)"
+            )
         try:
-            job = await self.start_ota(system_id, image)
+            job = await self.start_ota(system_id, image, role=role)
         except KeyError:
-            return hub.reject(message, reason=f"No such device: {system_id}")
-        except RuntimeError as ex:
+            return hub.reject(message, reason=self._no_device(system_id))
+        except (ValueError, RuntimeError) as ex:
             return hub.reject(message, reason=str(ex))
+        except trio.TooSlowError:
+            return hub.reject(
+                message,
+                reason=f"Timeout while reading UWB_ROLE of device "
+                f"{system_id} for the species check",
+            )
 
         return hub.create_response_or_notification(
             body={"type": "X-RTLS-OTA", "id": system_id, "job": job},
@@ -1893,26 +2101,84 @@ class RtlsExtension(Extension):
             in_response_to=message,
         )
 
-    async def _handle_RTLS_GEOM(
+    async def _handle_RTLS_FORGET(
         self, message: "FlockwaveMessage", sender: "Client", hub: "MessageHub"
     ):
-        # Lazy import: geometry_agreement.py imports helpers from this module.
-        from .geometry_agreement import DEFAULT_TOLERANCE_M, run_agreement
-
         body = message.body
         try:
-            ids = _get_optional_device_ids(body)
-            tolerance = body.get("tolerance", DEFAULT_TOLERANCE_M)
-            if (
-                isinstance(tolerance, bool)
-                or not isinstance(tolerance, (int, float))
-                or not 0.0 < float(tolerance) <= 1.0
-            ):
-                raise ValueError("Invalid tolerance (metres, 0 < tolerance <= 1)")
-            result = run_agreement(self, ids=ids, tolerance=float(tolerance))
+            # a single id follows the ids rule too (JSON true is not 1)
+            ids = _get_optional_device_ids(
+                body if "ids" in body else {"ids": [body.get("id")]}
+            )
         except ValueError as ex:
             return hub.reject(message, reason=str(ex))
-        return hub.create_response_or_notification(body=result, in_response_to=message)
+        result = {
+            str(system_id): self.forget_device(system_id)
+            for system_id in dict.fromkeys(ids or ())
+        }
+        if any(entry["forgotten"] for entry in result.values()):
+            await self._on_inf_change(time.monotonic())
+        return hub.create_response_or_notification(
+            body={"type": "X-RTLS-FORGET", "result": result},
+            in_response_to=message,
+        )
+
+    def forget_device(self, system_id: int) -> dict[str, Any]:
+        """Drop everything kept about an offline device: its X-RTLS-INF
+        entry and its stale stats. A live device cannot be forgotten (it
+        would be listed again on its next heartbeat)."""
+        if self._protocol is not None and system_id in self._protocol.devices:
+            return {"forgotten": False, "detail": f"Device {system_id} is online"}
+        if system_id not in self._lost and system_id not in self._stats:
+            return {"forgotten": False, "detail": f"No such device: {system_id}"}
+        self._lost.pop(system_id, None)
+        self._retained_params.pop(system_id, None)
+        self._prune_stats(system_id)
+        self._sleep_pins.pop(system_id, None)
+        self._sync_anchor_beacons()
+        return {"forgotten": True}
+
+    async def _handle_RTLS_LOCK(
+        self, message: "FlockwaveMessage", sender: "Client", hub: "MessageHub"
+    ):
+        try:
+            body = await handle_lock_request(self, message.body)
+        except ValueError as ex:
+            return hub.reject(message, reason=str(ex))
+        if body["results"]:
+            await self._on_inf_change(time.monotonic())
+        return hub.create_response_or_notification(body=body, in_response_to=message)
+
+    def show_start_refusal(self) -> str | None:
+        """Why a flight may not be authorized or scheduled now, or None (see
+        :func:`.anchor_lock.show_gate`). Exported to the show extension."""
+        return show_gate(self)["reason"]
+
+    def _refusal_detail(self, system_id: int, accepted: bool) -> dict[str, str]:
+        """``{"detail": "RTLS anchor A3 is locked"}`` for a write a locked
+        anchor refused, else nothing."""
+        locked = None if accepted else locked_detail(self, system_id)
+        return {} if locked is None else {"detail": locked}
+
+    async def _handle_RTLS_CELL(
+        self, message: "FlockwaveMessage", sender: "Client", hub: "MessageHub"
+    ):
+        try:
+            body = await handle_cell_request(self, message.body)
+        except ValueError as ex:
+            return hub.reject(message, reason=str(ex))
+        if body["results"]:
+            await self._on_inf_change(time.monotonic())
+        return hub.create_response_or_notification(body=body, in_response_to=message)
+
+    async def _handle_RTLS_SURVEY(
+        self, message: "FlockwaveMessage", sender: "Client", hub: "MessageHub"
+    ):
+        try:
+            body = await handle_survey_request(self, message.body)
+        except ValueError as ex:
+            return hub.reject(message, reason=str(ex))
+        return hub.create_response_or_notification(body=body, in_response_to=message)
 
     async def _handle_RTLS_VERIFY(
         self, message: "FlockwaveMessage", sender: "Client", hub: "MessageHub"
@@ -1942,31 +2208,96 @@ class RtlsExtension(Extension):
                 "(set ext.app when driving the extension outside the server)"
             )
 
+    def _no_device(self, system_id: int) -> str:
+        """Why a command cannot reach a device that is not live."""
+        if system_id in self._lost:
+            return f"Device {system_id} is offline"
+        return f"No such device: {system_id}"
+
     def _require_protocol(self) -> RtlsProtocol:
         if self._protocol is None:
             raise RuntimeError("rtls protocol is not running")
         return self._protocol
 
-    def _inf_status(self, now: float) -> dict[str, dict[str, Any]]:
-        """The full X-RTLS-INF status map: one entry per live device, keyed
-        by system id (as string). Shared by the query response and the
-        gained/lost broadcast so both carry the same body shape."""
+    def _device_role(self, system_id: int) -> str | None:
+        """A live device's role for display and the stats shape: its cached
+        ``UWB_ROLE``, else the one it had before it was lost; None while the
+        device is offline or its role is not yet known. Commands use
+        :meth:`_command_role`."""
+        device = self._protocol.devices.get(system_id) if self._protocol else None
+        if device is None:
+            return None
+        params = _decoded_device_params(device, ("UWB_ROLE",))
+        if "UWB_ROLE" not in params:
+            params = {
+                k: v
+                for k, v in self._retained_params.get(system_id, {}).items()
+                if k == "UWB_ROLE"
+            }
+        return role_from_params(params)
+
+    def _identity_params(self, device) -> dict[str, Any]:
+        """A device's decoded parameters, filled in from what it reported
+        before it was lost while its new snapshot is incomplete. For naming
+        and display only: live checks read the device's own cache."""
+        retained = self._retained_params.get(device.system_id)
+        params = _decoded_device_params(device)
+        return params if retained is None else {**retained, **params}
+
+    def _release_retained_params(self, system_id: int) -> None:
+        """Drop a returned device's retained parameters once its new
+        snapshot is count-complete."""
+        if system_id not in self._retained_params or self._protocol is None:
+            return
+        device = self._protocol.devices.get(system_id)
+        if (
+            device is not None
+            and device.param_count is not None
+            and len(device.params) >= device.param_count
+        ):
+            del self._retained_params[system_id]
+
+    def _inf_body(self, now: float) -> dict[str, Any]:
+        """The X-RTLS-INF body of the query response and the broadcast."""
+        cell, cell_states = cell_view(self)
+        return {
+            "type": "X-RTLS-INF",
+            "status": self._inf_status(now, cell_states),
+            "anchors": [entry for _, entry in self._site_anchors()],
+            "survey": survey_json(self, anchor_views(self), now),
+            "anchorLock": lock_json(self),
+            "cellSettings": cell,
+        }
+
+    def _inf_status(
+        self,
+        now: float,
+        cell_states: dict[int, tuple[str, str | None]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """The full X-RTLS-INF status map: one entry per live or lost
+        device, keyed by system id (as string), with each live device's cell
+        settings state (``cell_states``, from :func:`cell_view` unless
+        given)."""
         devices = self._protocol.devices if self._protocol else {}
         claims, uav_ids = self._associations()
-        return {
+        status = {
             str(device.system_id): self._device_json(
                 device, now, claims.get(device.system_id), uav_ids.get(device.system_id)
             )
             for device in devices.values()
         }
-
-    def _sleep_state_known(self, device) -> bool:
-        """Whether a heartbeat has latched the device's sleep state within
-        the device timeout; past it (passive mode, where any traffic keeps a
-        device alive) the latch, and the FC_STATE that arrived with it, are
-        guesses. Both stamps come from the feed clock."""
-        latch = self._sleeping.get(device.system_id)
-        return latch is None or device.last_seen - latch[1] <= self._device_timeout
+        for system_id, device in self._lost.items():
+            if system_id not in devices:
+                status[str(system_id)] = self._device_json(
+                    device, now, None, None, online=False
+                )
+        if cell_states is None:
+            cell_states = cell_view(self)[1]
+        for system_id, (state, detail) in cell_states.items():
+            status[str(system_id)]["cellSettings"] = state
+            if detail is not None:
+                status[str(system_id)]["cellSettingsDetail"] = detail
+        return status
 
     def _device_json(
         self,
@@ -1974,261 +2305,166 @@ class RtlsExtension(Extension):
         now: float,
         flight_controller: FlightController | None,
         uav_id: str | None,
+        *,
+        online: bool = True,
     ) -> dict[str, Any]:
         job = self._ota_jobs.get(device.system_id)
-        params = _decoded_device_params(device)
-        # the state advertisement re-announces version/role every
-        # ADV_PERIOD_S, so it is a fresher source than the param cache
-        # (filled on discovery / explicit reads); the param path stays the
-        # fallback for boards without advertisement firmware
-        adv = self._adv.get(device.system_id, {})
-        role = adv.get("role") or role_from_params(params)
+        params = self._identity_params(device)
+        role = role_from_params(params)
 
         body = {
             "id": device.system_id,
+            "online": online,
             "address": list(device.address),
             "age": round(now - device.last_seen, 3),
-            "firmwareVersion": adv.get("firmwareVersion") or firmware_version(device),
+            "firmwareVersion": firmware_version(device),
             "paramCount": device.param_count,
             "otaStatus": job["status"] if job is not None else None,
         }
-        # The sleep flag is a passive latch of the last heartbeat's
-        # MAV_STATE; when the device has stayed alive past the device
-        # timeout without a heartbeat re-latching it (possible in passive
-        # mode, where ANY traffic refreshes liveness) the latched value is
-        # a guess -- omit the key so clients render "unknown" instead of a
-        # stale definite state. Both stamps come from the feed clock, so
-        # the comparison is immune to the query-time clock.
-        if self._sleep_state_known(device):
+        # an anchor in standby or off heartbeats STANDBY too: only its
+        # power state says whether it is asleep
+        if role in ANCHOR_ROLES:
+            power_state = self._power_state(device.system_id) if online else None
+            body["sleeping"] = power_state == "asleep"
+        else:
             # getattr: tolerate an SDK that predates sleep mode
             body["sleeping"] = bool(getattr(device, "sleeping", False))
-        if "uptimeMs" in adv:
-            body["uptimeMs"] = adv["uptimeMs"]
+        uptime_ms = self._uptime_ms.get(device.system_id)
+        if uptime_ms is not None:
+            body["uptimeMs"] = uptime_ms
         if uav_id is not None:
             body["uav"] = uav_id
         if flight_controller is not None:
             body["flightController"] = flight_controller
         if role is not None:
             body["role"] = role
+        if role == "tag":
+            body["cell"] = _cell_id_from_params(params)
         name = _device_name(device.system_id, params, role)
         if name is not None:
             body["name"] = name
-        twr = self._twr.get(device.system_id)
+        twr = self._twr_rows(device.system_id, now)
         if twr:
-            # one row per heard peer, freshest first, with the age derived from
-            # the harvest stamp so the client can flag stale (peer-quiet) rows
-            body["twr"] = [
-                {
-                    "peerMac": peer_mac,
-                    "distanceM": round(distance_m, 3),
-                    "ageMs": round(max(0.0, now - harvested) * 1000.0),
-                }
-                for peer_mac, (distance_m, harvested) in sorted(
-                    twr.items(), key=lambda kv: kv[1][1], reverse=True
-                )
-            ]
+            body["twr"] = twr
         return body
+
+    def _twr_rows(self, system_id: int, now: float) -> list[dict[str, Any]]:
+        """One X-RTLS-INF row per heard TWR peer, freshest first, with the
+        age derived from the harvest stamp so the client can flag stale
+        (peer-quiet) rows. A row carries the spread and sample count of the
+        summary generation its distance came with: a summary harvested no
+        earlier than the row (the firmware sends a generation in one
+        datagram, which also carries the legacy distance frame)."""
+        summary = self._twr_summary.get(system_id, {})
+        rows = []
+        for peer_mac, (distance_m, harvested) in sorted(
+            self._twr.get(system_id, {}).items(),
+            key=lambda kv: kv[1][1],
+            reverse=True,
+        ):
+            row: dict[str, Any] = {
+                "peerMac": peer_mac,
+                "distanceM": round(distance_m, 3),
+                "ageMs": round(max(0.0, now - harvested) * 1000.0),
+            }
+            spread = summary.get(peer_mac)
+            if spread is not None and spread[2] >= harvested:
+                row["madM"] = round(spread[0], 4)
+                row["count"] = spread[1]
+            rows.append(row)
+        return rows
 
     # ---- site / cell / anchor beacons ----
 
-    def _site_anchors(self) -> list[dict[str, Any]]:
-        """The site-level anchor list for X-RTLS-INF: one entry per anchor in
-        every known cell, with its stable beacon id, GPS position (origin+NED)
-        and ``active`` flag (true iff a matching live anchor device is online).
-        Derived from the same cell the anchor beacons render."""
-        out: list[dict[str, Any]] = []
-        if self._protocol is None:
-            return out
-        for cell_id, source in sorted(self._anchor_cell_sources.items()):
-            device = self._protocol.devices.get(source)
-            if device is None:
-                continue
-            try:
-                cell = cell_from_params(_decoded_device_params(device), cell_id=cell_id)
-            except (KeyError, TypeError, ValueError):
-                continue
-            for anchor in cell.anchors:
-                lat_e7, lon_e7, alt_mm = ned_to_global_e7(
-                    cell.origin, anchor.north_m, anchor.east_m, anchor.down_m
-                )
-                out.append(
-                    {
-                        "id": _anchor_beacon_id(cell_id, anchor.index),
-                        "cell": cell_id,
-                        "index": anchor.index,
-                        "mac": anchor.mac,
-                        "position": {
-                            "lat": round(lat_e7 * 1e-7, 7),
-                            "lon": round(lon_e7 * 1e-7, 7),
-                            "amsl": round(alt_mm * 1e-3, 3),
-                        },
-                        # native cell-frame NED (meters) alongside the derived
-                        # GPS position: the position-debug view plots anchors
-                        # and the X-RTLS-POS estimates in the same frame
-                        # without a lossy GPS round-trip
-                        "ned": {
-                            "north": round(anchor.north_m, 3),
-                            "east": round(anchor.east_m, 3),
-                            "down": round(anchor.down_m, 3),
-                        },
-                        "active": self._anchor_device_online(anchor.mac),
-                    }
-                )
-        return out
-
-    def _sync_anchor_beacons_for_system(self, system_id: int) -> None:
-        if self._protocol is None:
-            return
-        device = self._protocol.devices.get(system_id)
-        if device is not None:
-            self._sync_anchor_beacons(device, _decoded_device_params(device))
-
-    def _sync_anchor_beacons(self, device, params: dict[str, Any]) -> None:
-        """Reconcile the cell that ``device`` sources, and (when the beacon API
-        is available) the anchor beacons rendered from it. Only a tag carries
-        the cell geometry; any other role (or an invalid role) drops the cell
-        this device used to source.
-
-        Cell-source bookkeeping (``_anchor_cell_sources``) is maintained
-        unconditionally so the X-RTLS-INF site anchors list reflects the
-        advertised geometry even with ``register_beacons: false``; only the
-        per-anchor beacon create/update/drop is gated on the beacon API."""
-        role = _cell_source_role(device, params)
-        if role is None:
-            if "UWB_ROLE" in params:
-                self._drop_anchor_cells_for_source(device.system_id)
-            return
-        if role != "tag":
-            self._drop_anchor_cells_for_source(device.system_id)
-            return
-
-        try:
-            cell = cell_from_params(params, cell_id=_cell_id_from_params(params))
-        except (KeyError, TypeError, ValueError):
-            return
-
-        self._anchor_cell_sources[cell.cell_id] = device.system_id
-        # a CELL_ID change re-homes the device: without this, the old
-        # cell id would keep pointing at it and render a phantom cell
-        # with the NEW cell's geometry
-        self._drop_stale_anchor_cells_for_source(
-            device.system_id, keep_cell_id=cell.cell_id
+    def _site_anchors(self) -> list[tuple[int, dict[str, Any]]]:
+        """The X-RTLS-INF ``anchors`` list with each anchor's system ID:
+        every known anchor, online or lost, by cell and by its row in its
+        own ``UWB_AN*_MAC`` table (see :meth:`_site_anchor`)."""
+        devices = self._protocol.devices if self._protocol else {}
+        known = [(device, True) for device in devices.values()] + [
+            (device, False)
+            for system_id, device in self._lost.items()
+            if system_id not in devices
+        ]
+        origins = self._cell_origins()
+        anchors = []
+        for device, online in known:
+            params = self._identity_params(device)
+            if role_from_params(params) in ANCHOR_ROLES:
+                entry = _site_anchor(device.system_id, params, online, origins)
+                anchors.append((device.system_id, entry))
+        anchors.sort(
+            key=lambda anchor: (
+                anchor[1]["cell"],
+                anchor[1]["index"] is None,
+                anchor[1]["index"] or 0,
+                anchor[0],
+            )
         )
+        return anchors
 
+    def _cell_origins(self) -> dict[str, Origin]:
+        """Each cell's origin as its lowest online tag holds it: the anchors
+        store positions in the cell frame, and only a tag says where on the
+        map that frame is."""
+        devices = self._protocol.devices if self._protocol else {}
+        names = (*ORIGIN_PARAMS, "UWB_ROLE", "CELL_ID", "RTLS_CELL_ID")
+        origins: dict[str, Origin] = {}
+        for _, device in sorted(devices.items()):
+            params = _decoded_device_params(device, names)
+            if role_from_params(params) == "tag" and all(
+                name in params for name in ORIGIN_PARAMS
+            ):
+                lat_e7, lon_e7, alt_mm = (int(params[name]) for name in ORIGIN_PARAMS)
+                origins.setdefault(
+                    _cell_id_from_params(params), Origin(lat_e7, lon_e7, alt_mm)
+                )
+        return origins
+
+    def _anchor_system_ids(self) -> dict[int, int]:
+        """The system ID of the known anchor that has each ``UWB_MAC``; an
+        online anchor before a lost one."""
+        devices = self._protocol.devices if self._protocol else {}
+        system_ids: dict[int, int] = {}
+        for device in (*devices.values(), *self._lost.values()):
+            params = _decoded_device_params(device, ("UWB_ROLE", "UWB_MAC"))
+            if role_from_params(params) in ANCHOR_ROLES and "UWB_MAC" in params:
+                system_ids.setdefault(int(params["UWB_MAC"]), device.system_id)
+        return system_ids
+
+    def _on_param_cached(self, name: str) -> None:
+        """A parameter entered a device's cache: the anchors on the map
+        follow, and a position that changed is pushed."""
+        self._sync_anchor_beacons()
+        if name == anchor_location.PARAM:
+            self._inf_pending = True
+
+    def _sync_anchor_beacons(self) -> None:
+        """Renders every anchor that has a map position as a beacon and
+        drops the beacon of every other."""
         if self._beacon_api is None:
             return
-
-        active_ids = set()
-        for anchor in cell.anchors:
-            beacon_id = _anchor_beacon_id(cell.cell_id, anchor.index)
-            active_ids.add(beacon_id)
-            beacon = self._get_or_create_anchor_beacon(beacon_id)
+        placed = set()
+        for system_id, anchor in self._site_anchors():
+            position = anchor["position"]
+            beacon = (
+                self._get_or_create_anchor_beacon(anchor["id"]) if position else None
+            )
             if beacon is None:
                 continue
-
-            lat_e7, lon_e7, alt_mm = ned_to_global_e7(
-                cell.origin, anchor.north_m, anchor.east_m, anchor.down_m
+            placed.add(anchor["id"])
+            index = anchor["index"]
+            beacon.basic_properties.name = (
+                f"RTLS anchor {system_id}" if index is None else f"RTLS A{index}"
             )
-            beacon.basic_properties.name = f"RTLS A{anchor.index}"
             beacon.update_status(
                 position=GPSCoordinate(
-                    lat=lat_e7 * 1e-7,
-                    lon=lon_e7 * 1e-7,
-                    amsl=alt_mm * 1e-3,
+                    lat=position["lat"], lon=position["lon"], amsl=position["amsl"]
                 ),
-                active=self._anchor_device_online(anchor.mac),
+                active=anchor["active"],
             )
-
         for beacon_id in list(self._anchor_beacons):
-            if (
-                beacon_id.startswith(f"rtls::{cell.cell_id}::")
-                and beacon_id not in active_ids
-            ):
-                self._drop_anchor_beacon(beacon_id)
-
-    def _drop_anchor_cells_for_source(self, system_id: int) -> None:
-        for cell_id, source in list(self._anchor_cell_sources.items()):
-            if source != system_id:
-                continue
-            replacement = self._find_anchor_cell_source(cell_id)
-            if replacement is None:
-                self._drop_anchor_cell(cell_id)
-            else:
-                device, params = replacement
-                self._sync_anchor_beacons(device, params)
-
-    def _drop_stale_anchor_cells_for_source(
-        self, system_id: int, *, keep_cell_id: str
-    ) -> None:
-        """Drops (or re-homes onto another live tag) every cell mapping
-        this device sources under a cell id OTHER than ``keep_cell_id``
-        — its current one. The recursion through ``_sync_anchor_beacons``
-        terminates: a replacement source found for a cell id advertises
-        exactly that cell id, so its own resync keeps it."""
-        for cell_id, source in list(self._anchor_cell_sources.items()):
-            if source != system_id or cell_id == keep_cell_id:
-                continue
-            replacement = self._find_anchor_cell_source(cell_id)
-            if replacement is None:
-                self._drop_anchor_cell(cell_id)
-            else:
-                device, params = replacement
-                self._sync_anchor_beacons(device, params)
-
-    def _refresh_anchor_cells(self) -> None:
-        if self._protocol is None:
-            return
-        for cell_id, source in list(self._anchor_cell_sources.items()):
-            device = self._protocol.devices.get(source)
-            if device is None:
-                replacement = self._find_anchor_cell_source(cell_id)
-                if replacement is None:
-                    self._drop_anchor_cell(cell_id)
-                else:
-                    device, params = replacement
-                    self._sync_anchor_beacons(device, params)
-            else:
-                self._sync_anchor_beacons(device, _decoded_device_params(device))
-
-    def _find_anchor_cell_source(
-        self, cell_id: str
-    ) -> tuple[Any, dict[str, Any]] | None:
-        if self._protocol is None:
-            return None
-        for device in self._protocol.devices.values():
-            params = _decoded_device_params(device)
-            if _cell_source_role(device, params) != "tag":
-                continue
-            try:
-                cell = cell_from_params(params, cell_id=_cell_id_from_params(params))
-            except (KeyError, TypeError, ValueError):
-                continue
-            if cell.cell_id == cell_id:
-                return device, params
-        return None
-
-    def _anchor_device_online(self, mac: int | None) -> bool:
-        if mac is None or self._protocol is None:
-            return False
-        for device in self._protocol.devices.values():
-            params = _decoded_device_params(device)
-            if role_from_params(params) not in (
-                "anchor-initiator",
-                "anchor-responder",
-            ):
-                continue
-            try:
-                if int(params.get("UWB_MAC")) == int(mac):
-                    return True
-            except (TypeError, ValueError):
-                continue
-        return False
-
-    def _drop_anchor_cell(self, cell_id: str) -> None:
-        self._anchor_cell_sources.pop(cell_id, None)
-        prefix = f"rtls::{cell_id}::"
-        for beacon_id in list(self._anchor_beacons):
-            if beacon_id.startswith(prefix):
+            if beacon_id not in placed:
                 self._drop_anchor_beacon(beacon_id)
 
     def _get_or_create_anchor_beacon(self, beacon_id: str):
@@ -2259,16 +2495,18 @@ class RtlsExtension(Extension):
     def _clear_anchor_beacons(self) -> None:
         for beacon_id in list(self._anchor_beacons):
             self._drop_anchor_beacon(beacon_id)
-        self._anchor_cell_sources.clear()
 
     def exports(self):
         return {
+            "cluster_clock": self._cluster_clock,
             "devices": self._get_devices,
             "protocol": lambda: self._protocol,
             "get_param": self.get_param,
             "get_param_list": self.get_param_list,
             "set_param": self.set_param,
             "set_sleep": self.set_sleep,
+            "forget_device": self.forget_device,
+            "show_start_refusal": self.show_start_refusal,
             "start_ota": self.start_ota,
             "verify_species": self.verify_species,
         }
@@ -2279,110 +2517,28 @@ class RtlsExtension(Extension):
         return dict(self._protocol.devices)
 
 
-def _sleep_error(requested: bool, detail: str) -> dict[str, Any]:
-    """Uniform per-device error entry for an X-RTLS-SLEEP result."""
-    return {
-        "requested": requested,
-        "accepted": False,
-        "sleeping": None,
-        "detail": detail,
-    }
-
-
-def _presence_config(configuration) -> tuple[float, float]:
-    """Resolve the presence cadence from the extension configuration:
-    returns ``(heartbeat_interval, device_timeout)`` in seconds.
-
-    Active mode (default) keeps the classic 2 s probe / 6 s timeout.
-    Passive mode (``passive: true``) slows the probe to ``hello_interval``
-    (default 60 s) and defaults the timeout to 30 s — 3x the firmware's
-    10 s advertisement period — unless ``device_timeout`` is configured
-    explicitly."""
-    if configuration.get("passive", False):
-        heartbeat_interval = float(
-            configuration.get("hello_interval", DEFAULT_HELLO_INTERVAL)
-        )
-        device_timeout = float(
-            configuration.get("device_timeout", DEFAULT_PASSIVE_DEVICE_TIMEOUT)
-        )
-    else:
-        heartbeat_interval = float(
-            configuration.get("heartbeat_interval", DEFAULT_HEARTBEAT_INTERVAL)
-        )
-        device_timeout = float(
-            configuration.get("device_timeout", DEFAULT_DEVICE_TIMEOUT)
-        )
-    return heartbeat_interval, device_timeout
-
-
-def _datagram_system_ids(data: bytes) -> set[int]:
-    """The system ids carried in the MAVLink frame headers of one
-    datagram, extracted with a fresh throwaway parser (never the
-    protocol's shared stateful one). Undecodable bytes yield nothing."""
-    parser = load_dialect().MAVLink(None)
-    parser.robust_parsing = True
-    system_ids: set[int] = set()
-    for message in parser.parse_buffer(bytes(data)) or []:
-        if message.get_type() == "BAD_DATA":
-            continue
-        system_ids.add(message.get_srcSystem())
-    return system_ids
-
-
-def _sanitized_advertisement_frames(data: bytes, system_id: int) -> bytes:
-    """Re-serializes exactly the frames of one advertisement datagram that
-    belong to the advertising device: its HEARTBEAT(s) and its
-    PARAM_EXT_VALUE frames (component id 197, same system id as the
-    validated advertisement). Everything else is dropped.
-
-    The raw datagram must never be fed to the protocol core:
-
-    - its shared parser is STATEFUL across datagrams, so a truncated
-      trailing frame would leave it mid-frame and eat the first frame of
-      the next management datagram (cross-socket parser pollution);
-      the fresh per-datagram parser here provides isolation, and only
-      complete, re-serialized frames come out;
-    - frames piggybacked after a valid heartbeat could otherwise
-      fabricate other devices, refresh their liveness or overwrite their
-      cached parameters from a single spoofed datagram.
-    """
-    parser = load_dialect().MAVLink(None)
-    parser.robust_parsing = True
-    frames: list[bytes] = []
-    for message in parser.parse_buffer(bytes(data)) or []:
-        if (
-            message.get_srcSystem() != system_id
-            or message.get_srcComponent() != RTLS_COMPONENT_ID
-            or message.get_type() not in ("HEARTBEAT", "PARAM_EXT_VALUE")
-        ):
-            continue
-        frames.append(bytes(message.get_msgbuf()))
-    return b"".join(frames)
-
-
-def _load_advertisement_parser(log):
-    """Resolves ``rtlslink.advertisement.parse_advertisement``, or returns
-    ``None`` (after one warning) when the pinned rtls-link SDK predates
-    the advertisement module — the listener is then disabled and the rest
-    of the extension works as before."""
+def _image_species(image: str, declared: str | None) -> tuple[str | None, str | None]:
+    """The species (``"tag"`` / ``"anchor"``) of an OTA image and its
+    source: the image's build receipt (rtls-link-zephyr ``scripts/build.sh``),
+    else the role the client declared, else unknown. Raises ValueError when
+    the receipt cannot vouch for the image (stale, unreadable, an unknown
+    app) or contradicts the declared role."""
     try:
-        from rtlslink.advertisement import parse_advertisement
-    except ImportError:
-        if log:
-            log.warning(
-                "rtls: the pinned rtls-link SDK has no advertisement "
-                "parser (rtlslink.advertisement); state advertisements "
-                "will not be consumed — bump the rtls-link pin to enable "
-                "passive presence"
-            )
-        return None
-    return parse_advertisement
+        receipt = read_receipt(image)
+    except (json.JSONDecodeError, KeyError, TypeError, OSError) as ex:
+        raise ValueError(f"unreadable image receipt beside {image}: {ex}") from ex
+    if receipt is None:
+        return declared, ("declared" if declared else None)
+    if declared is not None and declared != receipt.app:
+        raise ValueError(
+            f"the image is a {receipt.app} image (its build receipt), not a "
+            f"{declared} image; refusing the upload"
+        )
+    return receipt.app, "receipt"
 
 
-def _configured_addresses(values, default_port: int) -> list[tuple[str, int]]:
-    """Parse configured ``host`` / ``host:port`` strings into address tuples,
-    defaulting the port to the extension's management port."""
-    return [parse_address(value, default_port) for value in values]
+#: events that only a live device's data may come from
+_LIVE_ONLY_EVENTS = frozenset(("stats", "twr", "twr_summary"))
 
 
 def _configured_devices(
@@ -2432,34 +2588,55 @@ def _cell_id_from_params(params: dict[str, Any]) -> str:
     return str(value) if value not in (None, "") else "default"
 
 
-def _cell_source_role(device, params: dict[str, Any]) -> str | None:
-    """The role to treat a device as for cell sourcing. A configured
-    ``UWB_ROLE`` is authoritative; lacking it, a device that has finished
-    listing and carries a full cell geometry is treated as a legacy tag (the
-    'cell inferred from tag params' compatibility bridge)."""
-    role = role_from_params(params)
-    if role is not None:
-        return role
-    if "UWB_ROLE" in params:
-        return None
-    if (
-        device.param_count is not None
-        and len(device.params) >= device.param_count
-        and _has_cell_geometry(params)
-    ):
-        return "tag"
-    return None
-
-
-def _has_cell_geometry(params: dict[str, Any]) -> bool:
-    return all(
-        name in params
-        for name in ("ORIGIN_LAT_E7", "ORIGIN_LON_E7", "ORIGIN_ALT_MM", "UWB_AN_COUNT")
-    )
-
-
-def _anchor_beacon_id(cell_id: str, index: int) -> str:
+def _anchor_beacon_id(cell_id: str, index: int | None, system_id: int) -> str:
+    """An anchor's X-RTLS-INF id: by its row in its own table, or by its
+    system ID while its ``UWB_MAC`` is in no row of it."""
+    if index is None:
+        return f"rtls::{cell_id}::device_{system_id}"
     return f"rtls::{cell_id}::anchor_{index}"
+
+
+def _site_anchor(
+    system_id: int, params: dict[str, Any], online: bool, origins: dict[str, Origin]
+) -> dict[str, Any]:
+    """One entry of the X-RTLS-INF ``anchors`` list: the anchor's row in its
+    own table, the position and survey ID it stores itself (``UWB_LOC``;
+    ``ned`` is null while it is not surveyed) and, through the origin of its
+    cell, where that is on the map (``position``, null without either)."""
+    cell_id = _cell_id_from_params(params)
+    index = _anchor_index_for_device(params)
+    stored = location_from_params(params)
+    location = None if stored is None else stored.location
+    ned = position = None
+    if location is not None:
+        north, east, down = location.ned_m
+        ned = {
+            "north": round(north, 3),
+            "east": round(east, 3),
+            "down": round(down, 3),
+        }
+        origin = origins.get(cell_id)
+        with suppress(ValueError):
+            if origin is not None:
+                lat_e7, lon_e7, alt_mm = ned_to_global_e7(origin, north, east, down)
+                position = {
+                    "lat": round(lat_e7 * 1e-7, 7),
+                    "lon": round(lon_e7 * 1e-7, 7),
+                    "amsl": round(alt_mm * 1e-3, 3),
+                }
+    mac = params.get("UWB_MAC")
+    return {
+        "id": _anchor_beacon_id(cell_id, index, system_id),
+        "cell": cell_id,
+        "index": index,
+        "mac": None if mac is None else int(mac),
+        "position": position,
+        "ned": ned,
+        "surveyId": None if location is None else location.survey_id,
+        "planar": location is not None and location.planar,
+        "active": online,
+        "systemId": system_id if online else None,
+    }
 
 
 def _device_name(
@@ -2497,9 +2674,16 @@ def _anchor_index_for_device(params: dict[str, Any]) -> int | None:
 def _missing_identity_param_names(
     params: dict[str, Any], role: str | None
 ) -> list[str]:
+    # A0's block, slots and slot length make the cell's rate (cell_settings.py)
+    rate = A0_RATE_PARAMS if role == "anchor-initiator" else ()
+    missing = [name for name in rate if name not in params]
+    return missing + _missing_naming_param_names(params, role)
+
+
+def _missing_naming_param_names(params: dict[str, Any], role: str | None) -> list[str]:
     """The identity params a device's snapshot must gain before its name
-    (anchor A-index) or cell geometry (tag) can resolve — an empty list
-    when nothing needs re-requesting.
+    (anchor A-index) or its frame (tag) can resolve — an empty list when
+    nothing needs re-requesting.
 
     Missing means absent from the snapshot, never present-but-mismatched:
     an anchor with a complete MAC table that simply does not contain its
@@ -2509,34 +2693,23 @@ def _missing_identity_param_names(
         if _anchor_index_for_device(params) is not None:
             return []  # A-index already resolves
         missing = [name for name in ("UWB_MAC", "UWB_AN_COUNT") if name not in params]
-        missing.extend(_missing_anchor_table_names(params, ("MAC",)))
+        missing.extend(_missing_anchor_table_names(params))
         return missing
     if role == "tag":
-        missing = [name for name in TAG_IDENTITY_PARAMS if name not in params]
-        # cell_from_params() also needs every counted anchor's NED triple
-        # (and the MAC drives the beacon's live/active matching); a hole
-        # there keeps the whole cell — hence the map beacons — unrendered
-        missing.extend(
-            _missing_anchor_table_names(params, ("X", "Y", "Z", "MAC", "BIAS_M"))
-        )
-        return missing
+        return [name for name in TAG_IDENTITY_PARAMS if name not in params]
     if role is None and "UWB_ROLE" not in params:
-        # the device cannot be classified (no advertisement, UWB_ROLE
-        # lost with the dump — or genuinely absent on a legacy tag, the
-        # _cell_source_role compatibility bridge, which is recognized
-        # only once the snapshot is count-complete). The marker makes the
-        # poll re-request the whole dump: holes whose names were never
-        # listed cannot be enumerated by targeted reads.
+        # the device cannot be classified (UWB_ROLE lost with the dump, or
+        # a legacy tag that genuinely lacks it). The marker makes the poll
+        # re-request the whole dump: holes whose names were never listed
+        # cannot be enumerated by targeted reads.
         return ["UWB_ROLE"]
     return []
 
 
-def _missing_anchor_table_names(
-    params: dict[str, Any], suffixes: tuple[str, ...]
-) -> list[str]:
-    """The absent ``UWB_AN{i}_{suffix}`` names for every anchor index the
-    snapshot's ``UWB_AN_COUNT`` declares — empty when the count itself is
-    absent (it is requested first) or undecodable."""
+def _missing_anchor_table_names(params: dict[str, Any]) -> list[str]:
+    """The absent ``UWB_AN{i}_MAC`` names for every row an anchor's
+    ``UWB_AN_COUNT`` declares — empty when the count itself is absent (it is
+    requested first) or undecodable."""
     if "UWB_AN_COUNT" not in params:
         return []
     try:
@@ -2546,66 +2719,150 @@ def _missing_anchor_table_names(
     count = max(0, min(count, REFILL_MAX_ANCHOR_TABLE))
     return [
         name
-        for index in range(count)
-        for name in (f"UWB_AN{index}_{suffix}" for suffix in suffixes)
+        for name in (f"UWB_AN{index}_MAC" for index in range(count))
         if name not in params
     ]
 
 
-def _stats_json(system_id: int, data: dict[str, Any]) -> dict[str, Any]:
+def _rounded(digits: int) -> Callable[[float], float]:
+    return lambda value: round(value, digits)
+
+
+def _code_name(names: dict[int, str]) -> Callable[[float], str]:
+    """Converter of a firmware state code (an exact small integer carried as
+    a float) to its name in one of the SDK's code tables; any other value is
+    ``"unknown"``."""
+
+    def convert(value: float) -> str:
+        code = int(value)
+        return names.get(code, "unknown") if code == value else "unknown"
+
+    return convert
+
+
+A0_RATE_PARAMS = ("UWB_BLOCK_MS", "UWB_SLOTS_RR", "UWB_SLOT_RSTU")
+
+
+def _running_or_none(value: float) -> int | None:
+    """``cellcfg`` and ``txgain``: -1 while the device runs no session."""
+    return None if value < 0 else int(value)
+
+
+def _survey_id_or_none(value: float) -> int | None:
+    """``sid``: 0 while the session advertises no location, -1 while no
+    session runs."""
+    return None if value <= 0 else int(value)
+
+
+#: stats (wire name) carried 1:1 into the X-RTLS-STATS body (key, converter),
+#: each present only while its stat is. Non-finite values are dropped.
+STATS_BODY_FIELDS: tuple[tuple[str, str, Callable[[float], Any]], ...] = (
+    # sleep state; omitted (not False) for firmware without sleep mode
+    ("slp", "sleeping", bool),
+    ("vbat", "batteryVoltage", _rounded(3)),
+    ("soc", "batteryPercent", _rounded(1)),
+    # positive while discharging
+    ("ibat", "batteryCurrentA", _rounded(3)),
+    ("btemp", "batteryTemperatureC", _rounded(1)),
+    ("pwrst", "powerState", _code_name(ANCHOR_POWER_STATES)),
+    ("pwrin", "powerInput", _code_name(ANCHOR_POWER_INPUTS)),
+    ("chg", "charging", _code_name(ANCHOR_CHARGE_PHASES)),
+    ("chgblk", "chargeBlock", _code_name(ANCHOR_CHARGE_BLOCKS)),
+    ("uwbst", "uwbStatus", int),
+    ("rnghz", "rangingRateHz", _rounded(2)),
+    ("urst", "radioRestarts", int),
+    # the anchor's LOCK: it refuses every remote change while set
+    ("lock", "locked", bool),
+    ("elink", "ethernetLink", bool),
+    ("edrop", "ethernetDrops", int),
+    # rssi only while associated; wdisc/wtxerr count since boot
+    ("rssi", "wifiRssiDbm", int),
+    ("wdisc", "wifiDisconnects", int),
+    ("wtxerr", "wifiTxErrors", int),
+    ("boots", "bootCount", int),
+    # the code and TX level of the session the device runs (cell_settings.py)
+    ("cellcfg", "cellConfig", _running_or_none),
+    ("txgain", "txGain", _running_or_none),
+    # the survey ID of the position an anchor's session advertises, and the
+    # one a tag's table follows
+    ("sid", "surveyId", _survey_id_or_none),
+    # an anchor's worst live range to an initiator minus the one its survey
+    # measured there, and that initiator's UWB MAC; absent while it has no
+    # reading. As reported: the warning compares it with a bound, and a
+    # rounded 0.08004 would not warn where the anchor's own ring does.
+    ("rdev", "rangeDeviationM", float),
+    ("rdevmac", "rangeDeviationInitiatorMac", int),
+    *((name, key, int) for name, key in TAG_SURVEY_STATS),
+    ("rstc", "resetCause", int),
+    # cluster-clock sync freshness (fleet-verify clock rule and the UI)
+    ("clkok", "clockSyncOk", bool),
+    # the anchors the tag's chip flagged NLOS on most rows and the anchors
+    # its solver is outvoting: bit i is row i of the tag's anchorTable
+    ("nlosmask", "nlosMask", int),
+    ("outmask", "outvotedMask", int),
+)
+
+#: the X-RTLS-STATS keys of the tag's solver stats, sent as 0 while the stat
+#: is absent; anchors do not solve and omit them
+TAG_SOLVER_FIELDS = (
+    ("rate", "solveRateHz", float),
+    ("solvepct", "solvePct", float),
+    ("anc", "anchorsSeen", int),
+    ("agems", "fixAgeMs", int),
+    ("ppm", "clockPpm", float),
+    ("ancmask", "anchorMask", int),
+)
+
+ANCHOR_ROLES = ("anchor-initiator", "anchor-responder")
+
+
+def _finite_stat(data: dict[str, Any], name: str) -> float | None:
+    """A stat's value, or None while it is absent or not finite (which can
+    be neither JSON nor graded)."""
+    if name not in data:
+        return None
+    value = float(data[name])
+    return value if math.isfinite(value) else None
+
+
+def _is_anchor_stats(role: str | None) -> bool:
+    """Whether a stats snapshot takes the anchor shape: only once UWB_ROLE
+    says anchor. A tag's 10 s status report carries no solver stats either,
+    so an unknown role stays tag-shaped."""
+    return role in ANCHOR_ROLES
+
+
+def _stats_json(
+    system_id: int, data: dict[str, Any], role: str | None = None
+) -> dict[str, Any]:
     """Map the SDK's NAMED_VALUE_FLOAT stat names to the UI body shape.
 
-    ``anc``/``agems``/``ancmask`` are integer-semantic floats over the wire
-    (anchor count, milliseconds, bitmask); cast them to int for the UI."""
-    body = {
-        "id": int(system_id),
-        "solveRateHz": float(data.get("rate", 0.0)),
-        "solvePct": float(data.get("solvepct", 0.0)),
-        "anchorsSeen": int(data.get("anc", 0)),
-        "fixAgeMs": int(data.get("agems", 0)),
-        "clockPpm": float(data.get("ppm", 0.0)),
-        "anchorMask": int(data.get("ancmask", 0)),
-    }
-    if "slp" in data:
-        # sleep state rides the stats stream too; omitted (not False) for
-        # firmware that predates sleep mode, so the UI can tell "unknown"
-        body["sleeping"] = bool(data["slp"])
-    if "vbat" in data:
-        # Battery voltage is optional because only newer boards can measure it
-        # while the flight-controller rail is off.
-        body["batteryVoltage"] = round(float(data["vbat"]), 3)
-    if "clkok" in data:
-        # cluster-clock sync freshness: the fleet-verify clock rule and the
-        # UI both need it; previously only the show-clock pin manager
-        # consumed it internally
-        body["clockSyncOk"] = bool(data["clkok"])
-    # Automatic cell geometry (rtls-link-zephyr#210): the tag's fit state
-    # (0 manual, 1 waiting, 2 calibrating, 3 calibrated, 4 failed), why the
-    # last fit was rejected (0 none, 1 anchor count not 4 or 8, 2 anchor
-    # missing, 3 side too short, 4 not a rectangle, 5 top plane not above
-    # the bottom one), the rectangle-diagonal residual, the largest live
-    # drift since calibration and the seven fitted AN0-ANi distances (0
-    # without a fit; a four-anchor cell reports the first three). The fleet
-    # agreement check (X-RTLS-GEOM) compares the distances.
-    # non-finite floats cannot be JSON and cannot be graded: drop them
-    if "geom" in data and math.isfinite(float(data["geom"])):
-        body["geometryState"] = int(data["geom"])
-    if "gfail" in data and math.isfinite(float(data["gfail"])):
-        body["geometryReason"] = int(data["gfail"])
-    if "gres" in data and math.isfinite(float(data["gres"])):
-        body["geometryResidualM"] = round(float(data["gres"]), 4)
-    if "gdrift" in data and math.isfinite(float(data["gdrift"])):
-        body["geometryDriftM"] = round(float(data["gdrift"]), 4)
-    distances = [data.get(f"gd{i}") for i in range(1, 8)]
-    if any(d is not None for d in distances):
-        # the firmware sends 0 for a distance it has no fit for (a
-        # four-anchor cell's top plane, or no fit at all): not a distance
-        body["geometryDistancesM"] = [
-            round(float(d), 4)
-            if d is not None and math.isfinite(float(d)) and float(d) > 0.0
-            else None
-            for d in distances
-        ]
+    Integer-semantic floats (counts, milliseconds, bitmasks) are cast to int
+    and state codes to their names."""
+    body: dict[str, Any] = {"id": int(system_id)}
+    if not _is_anchor_stats(role):
+        for name, key, convert in TAG_SOLVER_FIELDS:
+            body[key] = convert(data.get(name, 0.0))
+    for name, key, convert in STATS_BODY_FIELDS:
+        value = _finite_stat(data, name)
+        if value is not None:
+            body[key] = convert(value)
+    # UWB link quality over the tag's last report interval: the weakest
+    # anchor's mean RSSI (0: no row carried a reading) and the solver's mean
+    # residual RMS (-1: no solve). A sentinel becomes null.
+    rssi = _finite_stat(data, "urssi")
+    if rssi is not None:
+        body["uwbRssiDbm"] = round(rssi, 1) if rssi < 0.0 else None
+    # the pack's level: ok, warning (below its warning level while running
+    # from it) or low (latched)
+    lowbat = _finite_stat(data, "lowbat")
+    if lowbat is not None:
+        level = _code_name(ANCHOR_LOW_BATTERY)(lowbat)
+        body["lowBattery"] = level == "low"
+        body["batteryWarning"] = level == "warning"
+    rmse = _finite_stat(data, "rmse")
+    if rmse is not None:
+        body["residualRmsM"] = round(rmse, 4) if rmse >= 0.0 else None
     return body
 
 
@@ -2736,38 +2993,27 @@ schema = {
         },
         "devices": {
             "type": "array",
-            "title": "Static device addresses (in addition to broadcast)",
+            "title": "Device management addresses to heartbeat from startup; "
+            "boards streaming to listen_port are found without them",
             "items": {"type": "string"},
             "default": [],
         },
-        "broadcast": {
-            "type": "array",
-            "title": "Broadcast addresses for discovery",
-            "items": {"type": "string"},
-            "default": ["255.255.255.255"],
+        "listen_port": {
+            "type": "integer",
+            "title": "Local UDP port the devices stream their telemetry to "
+            "(their MGMT_PORT)",
+            "default": DEFAULT_LISTEN_PORT,
         },
         "register_beacons": {
             "type": "boolean",
             "title": "Register configured RTLS anchors as map beacons",
             "default": True,
         },
-        "advertisement_port": {
-            "type": "integer",
-            "title": "UDP port for the devices' state advertisements "
-            "(0 disables the listener)",
-            "default": 3343,
-        },
-        "passive": {
+        "lock_required_for_show": {
             "type": "boolean",
-            "title": "Passive presence: track devices from their state "
-            "advertisements and slow active probing to the hello interval "
-            "(requires advertisement-capable firmware on the fleet)",
-            "default": False,
-        },
-        "hello_interval": {
-            "type": "number",
-            "title": "Interval of the active hello probe in passive mode, in seconds",
-            "default": 60,
+            "title": "Authorize or schedule a flight only while every online "
+            "anchor reports its lock",
+            "default": True,
         },
     }
 }
