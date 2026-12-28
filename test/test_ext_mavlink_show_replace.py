@@ -28,6 +28,8 @@ from flockwave.server.ext.mavlink.show_slot import (
     SHOW_SLOT_PATH,
     ShowUploadRefusedError,
 )
+from flockwave.server.ext.show.extension import DroneShowExtension
+from flockwave.server.ext.show.rth import RTHPlan
 
 VECTORS = Path(__file__).parent / "fixtures" / "gdm-vectors"
 FLAT = (VECTORS / "flat-single" / "d01.gdmb").read_bytes()
@@ -145,10 +147,18 @@ def drone(calls) -> FakeDrone:
 
 
 @fixture
-def uav(calls, ftp, drone, monkeypatch) -> MAVLinkUAV:
+def show() -> DroneShowExtension:
+    return DroneShowExtension()
+
+
+@fixture
+def uav(calls, ftp, drone, show, monkeypatch) -> MAVLinkUAV:
+    app = SimpleNamespace(import_api=lambda *_: SimpleNamespace(**show.exports()))
     uav = MAVLinkUAV(
         "01",
-        driver=SimpleNamespace(autopilot_factory=None, log=logging.getLogger("t")),
+        driver=SimpleNamespace(
+            app=app, autopilot_factory=None, log=logging.getLogger("t")
+        ),
     )
     uav.notify_updated = lambda: None
 
@@ -179,8 +189,10 @@ KINDS = mark.parametrize("kind", ["gdm", "skyc"])
 
 
 @KINDS
-async def test_upload_flow(uav, calls, kind):
+async def test_upload_flow(uav, calls, kind, show):
+    show._rth_plans.set(uav.id, RTHPlan("previous", (1_000_000,)))
     await upload(uav, kind)
+    assert show._rth_plans.get(uav.id) is None
 
     # No REMOVE_SHOW command: the MAVFTP removals replace it
     assert calls == [
@@ -295,7 +307,8 @@ async def test_upload_survives_naks_whose_errno_was_overwritten(uav, ftp, errno)
     assert ftp.files == {SHOW_SLOT_PATH: FLAT}
 
 
-async def test_a_failing_slot_write_still_fails_the_upload(uav, ftp, monkeypatch):
+async def test_a_failing_slot_write_still_fails_the_upload(uav, ftp, monkeypatch, show):
+    show._rth_plans.set(uav.id, RTHPlan("previous", (1_000_000,)))
     ftp.nak = OperationNotAcknowledgedError(MAVFTPErrorCode.FAIL_ERRNO, 5)
 
     async def put(data, remote_path, *, parents=False, skip_crc_check=False):
@@ -305,6 +318,7 @@ async def test_a_failing_slot_write_still_fails_the_upload(uav, ftp, monkeypatch
 
     with raises(OperationNotAcknowledgedError):
         await upload(uav, "gdm")
+    assert show._rth_plans.get(uav.id) is None
 
 
 @mark.parametrize("version", [0.0, 2.0])

@@ -37,6 +37,7 @@ from flockwave.server.errors import NotSupportedError
 from flockwave.server.ext.rc import RCExtensionAPI
 from flockwave.server.ext.show.config import AuthorizationScope
 from flockwave.server.ext.show.takeoff import split_start_time
+from flockwave.server.ext.show.types import ShowExtensionAPI
 from flockwave.server.model.battery import BatteryInfo
 from flockwave.server.model.commands import (
     Progress,
@@ -2676,6 +2677,7 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
 
     async def remove_show(self) -> None:
         """Asks the UAV to remove the current drone show file."""
+        self.driver.app.import_api("show", ShowExtensionAPI).clear_rth_plan(self.id)
         # param1 = 1 if we want to clear the show file
         success = await self.driver.send_command_long(
             self, MAVCommand.USER_1, SkybrushUserCommand.REMOVE_SHOW
@@ -3182,6 +3184,8 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         self._ensure_disarmed_for_show_upload()
 
         async with MAVFTP.use_for_uav(self) as ftp:
+            # A failed write can already have truncated the previous show.
+            self.driver.app.import_api("show", ShowExtensionAPI).clear_rth_plan(self.id)
             await write_show_slot(ftp, data)
 
     def _ensure_disarmed_for_show_upload(self) -> None:
