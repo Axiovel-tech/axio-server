@@ -158,7 +158,8 @@ async def test_broadcast_land_reports_each_drone_and_unicasts_the_silent_one():
     # The silent drone gets the command on its own address, as in unicast mode
     assert singles == []
     await results[silent]
-    assert singles == [("land", silent, {"transport": transport})]
+    [(command, drone, options)] = singles
+    assert (command, drone, options["transport"]) == ("land", silent, transport)
     [warning] = warnings
     assert "1 of 4 drones" in warning
     assert warning.endswith(": 4")

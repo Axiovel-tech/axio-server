@@ -159,3 +159,29 @@ async def test_arm_and_disarm_cancel_the_retries_of_each_other(
 
     [error] = first
     assert "superseded" in str(error)
+
+
+async def test_the_retry_of_a_broadcast_does_not_cancel_a_newer_command(autojump_clock):
+    # Disarm goes out while the broadcast Land still waits for acknowledgments;
+    # sending the Land again to the silent drone is not a newer command
+    driver, uav, sent = make_driver(silent=MAVCommand.COMPONENT_ARM_DISARM)
+    land, disarmed = [], []
+
+    async with trio.open_nursery() as nursery:
+        nursery.start_soon(
+            outcome, driver.send_landing_signal([uav], transport=BROADCAST), land
+        )
+        await trio.sleep(driver.broadcast_ack_timeout / 2)
+        nursery.start_soon(outcome, disarm(driver, uav), disarmed)
+        await trio.sleep(driver.broadcast_ack_timeout)
+        [results] = land
+        await results[uav]
+        landed_at = trio.current_time()
+        await trio.sleep(3)
+        assert not disarmed
+        nursery.cancel_scope.cancel()
+
+    assert [cmd for _, cmd in sent].count(MAVCommand.NAV_LAND) == 2
+    assert any(
+        at > landed_at and cmd == MAVCommand.COMPONENT_ARM_DISARM for at, cmd in sent
+    )
