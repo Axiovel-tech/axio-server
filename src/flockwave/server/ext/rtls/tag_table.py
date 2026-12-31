@@ -4,8 +4,7 @@ A tag keeps no anchor list: it builds its table from the positions the
 anchors advertise (rtls-link-zephyr ``docs/reference/anchor-geometry.md``,
 "The tag's table" and "Tag telemetry"). Its 2 Hz health report says how many
 rows it uses (``anuse``), how many anchors it hears and leaves out
-(``anexc``), the drift of the live ranges from the advertised positions
-(``sdrift``) and, one anchor per report in rotation, who holds which row
+(``anexc``) and, one anchor per report in rotation, who holds which row
 (``antbl``). The server assembles the table over the rotation.
 
 The packing of ``antbl`` and its states are the SDK's
@@ -21,12 +20,11 @@ from rtlslink.protocol import ANCHOR_TABLE_STATES, decode_anchor_table_entry
 
 __all__ = ("IN_USE", "TABLE_STAT", "TAG_SURVEY_STATS", "AnchorTable", "TableEntry")
 
-#: wire name, X-RTLS-STATS key and decimals (None: an integer) of the stats
-#: a tag reports of its table besides ``sid``
-TAG_SURVEY_STATS: tuple[tuple[str, str, Optional[int]], ...] = (
-    ("anuse", "anchorsUsed", None),
-    ("anexc", "anchorsExcluded", None),
-    ("sdrift", "surveyDriftM", 4),
+#: wire name and X-RTLS-STATS key of the counts a tag reports of its table
+#: besides ``sid``
+TAG_SURVEY_STATS: tuple[tuple[str, str], ...] = (
+    ("anuse", "anchorsUsed"),
+    ("anexc", "anchorsExcluded"),
 )
 
 TABLE_STAT = "antbl"

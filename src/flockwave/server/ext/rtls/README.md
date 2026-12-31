@@ -115,7 +115,11 @@ enables it.
   in the anchors' RAM: an anchor returns to its stored session by itself
   when the server goes away), fits the positions to the ranges, and on the
   operator's commit writes each anchor its `UWB_LOC`: position, survey ID
-  and its own measured range to the stored initiator. The anchors are the
+  and its own measured range to the stored initiator. Before it, an anchor
+  whose firmware has them gets `UWB_REF2_MM` to `UWB_REF4_MM`, its measured
+  ranges to the leaders its `UWB_INIT2_MAC` to `UWB_INIT4_MAC` name (0 without
+  a leader or a usable range); one that misses one of these is not given its
+  position. The anchors are the
   only store: the survey ID continues from what they hold (a commit is
   refused while an online anchor's stored value cannot be read), a missed
   write is not rolled back, and the commit does not lock (Control locks
@@ -182,14 +186,15 @@ enables it.
 - `survey_view.py`: the survey the cell is on: the `survey` member of
   `X-RTLS-INF`, the lock warnings `not-surveyed`, `range-deviation` and
   `range-deviation-danger`, and the Verify rules `survey` and `anchors`.
-  Each anchor is graded once using the larger absolute deviation from
-  either initiator (`rdev`, `rdev2`). Missing readings are unknown.
+  Each anchor is graded on its worst link to an initiator (`rdev`), and the
+  warning names that initiator (`rdevmac`). A missing reading is unknown.
 - `tag_table.py`: a tag's anchor table assembled from `antbl`.
 - `survey.py`: `X-RTLS-SURVEY`, the survey run as a state machine and its
   commit; `survey_group.py` who takes part and in which order,
   `survey_request.py` the request's frame, placement and skipped pairs,
   `survey_notify.py` the pushes of its state,
-  `survey_commit.py` the survey ID and the `UWB_LOC` values and write.
+  `survey_commit.py` the survey ID, the `UWB_LOC` values and references,
+  and their write.
 - `survey_step.py`: one survey step on the anchors, over the extension's
   own socket: the command and the report are the SDK's (`rtlslink.survey`),
   the write-and-wait is done here because the SDK's needs its own client.

@@ -1,5 +1,5 @@
 """What a survey commit writes: the survey ID, each anchor's ``UWB_LOC``
-and the write itself.
+and range-check references, and the write itself.
 
 The anchors are the only store. The survey ID continues the sequence the
 known anchors hold, so a new server at a venue goes on where the last one
@@ -38,6 +38,7 @@ __all__ = (
     "next_survey_id",
     "plan_commit",
     "read_stored",
+    "reference_values",
     "running_ids",
     "stored_positions",
     "write_locations",
@@ -56,6 +57,21 @@ _READ_TIMEOUT = 2.0
 
 #: row 0 of an anchor's stored table: its stored initiator
 _STORED_INITIATOR = "UWB_AN0_MAC"
+
+#: the leaders of rounds 1 to 3 and the parameter that keeps the range to
+#: each, the reference of the anchor's range check there (rtls-link-zephyr
+#: ``docs/reference/anchor-health.md``, "Range check")
+_LEADERS = (
+    ("UWB_INIT2_MAC", "UWB_REF2_MM"),
+    ("UWB_INIT3_MAC", "UWB_REF3_MM"),
+    ("UWB_INIT4_MAC", "UWB_REF4_MM"),
+)
+
+#: what a commit reads of an anchor besides ``UWB_LOC``
+_COMMIT_READS = (
+    _STORED_INITIATOR,
+    *(name for leader in _LEADERS for name in leader),
+)
 
 #: what ``UWB_LOC`` carries of a coordinate: 24 bits of millimetres
 _MAX_COORDINATE_M = 8388.0
@@ -110,7 +126,7 @@ async def read_stored(
 ) -> list[int]:
     """Reads what a fit and a commit need of the live anchors ``ids`` into
     their parameter caches: the stored location, again when ``fresh`` asks,
-    and the stored initiator where it is not cached. Returns the anchors
+    and the initiators with their references where not cached. Returns the anchors
     whose stored location did not come: what they hold is not known, unless
     their parameter list shows they have no such parameter."""
     devices = ext._require_protocol().devices
@@ -130,7 +146,7 @@ async def read_stored(
             device = devices.get(system_id)
             if device is None:
                 continue
-            for name in (LOC_PARAM, _STORED_INITIATOR):
+            for name in (LOC_PARAM, *_COMMIT_READS):
                 wanted = name not in device.params or (fresh and name == LOC_PARAM)
                 if wanted and not lacks_param(device, name):
                     nursery.start_soon(read, system_id, name)
@@ -162,6 +178,9 @@ class Plan:
     survey_id: int
     #: the ``UWB_LOC`` value of each anchor of the group
     values: dict[int, str]
+    #: the references to the leaders of rounds 1 to 3 of each anchor, by
+    #: parameter, those its firmware has
+    references: dict[int, dict[str, int]]
     #: what each of them held when the plan was made
     before: dict[int, str]
 
@@ -200,7 +219,8 @@ async def plan_commit(
             raise CommitRefused(reason)
         survey_id = next_survey_id(known_survey_ids(ext))
         values = location_values(ext, anchors, fit, measurements, survey_id)
-        return Plan(survey_id, values, _stored_values(ext, ids))
+        references = reference_values(ext, anchors, measurements)
+        return Plan(survey_id, values, references, _stored_values(ext, ids))
     reason = _not_read(ext, await read_stored(ext, ids, fresh=True))
     if reason is not None:
         raise CommitRefused(reason)
@@ -247,6 +267,20 @@ def commit_refusal(
     return write_refusal(ext) or armed_refusal(ext)
 
 
+def _reference_mm(
+    measurements: Mapping[tuple[int, int], DirectedRange],
+    initiator: int,
+    responder: int,
+) -> int:
+    """The range ``responder`` measured in the step ``initiator`` led, mm; 0
+    when that range is missing or unusable, which no step has for an anchor
+    to itself or to an anchor out of the group."""
+    measured = measurements.get((initiator, responder))
+    if measured is None or not measured.usable:
+        return 0
+    return round(measured.range_m * 1000)
+
+
 def location_values(
     ext: "RtlsExtension",
     anchors: Sequence[Anchor],
@@ -255,9 +289,7 @@ def location_values(
     survey_id: int,
 ) -> dict[int, str]:
     """The ``UWB_LOC`` value of each anchor: its fitted position, the
-    survey ID, the planar flag and its reference, the range it measured in
-    the step its stored initiator led (0 for the initiator itself, and when
-    that range is missing or the stored initiator is not in the group)."""
+    survey ID, the planar flag and its reference to its stored initiator."""
     from .extension import _decoded_device_params
 
     devices = ext._require_protocol().devices
@@ -267,10 +299,7 @@ def location_values(
         device = devices.get(anchor.system_id)
         params = _decoded_device_params(device, (_STORED_INITIATOR,)) if device else {}
         initiator = by_mac.get(params.get(_STORED_INITIATOR, 0), 0)
-        measured = measurements.get((initiator, anchor.system_id))
-        reference_mm = 0
-        if measured is not None and measured.usable:
-            reference_mm = round(measured.range_m * 1000)
+        reference_mm = _reference_mm(measurements, initiator, anchor.system_id)
         north, east, down = fit.anchors[anchor.system_id].position
         location = AnchorLocation.from_metres(
             north, east, down, survey_id, planar=fit.planar
@@ -281,29 +310,67 @@ def location_values(
     return values
 
 
+def reference_values(
+    ext: "RtlsExtension",
+    anchors: Sequence[Anchor],
+    measurements: Mapping[tuple[int, int], DirectedRange],
+) -> dict[int, dict[str, int]]:
+    """Each anchor's references to the leaders of rounds 1 to 3 its
+    parameters name, by the parameter that keeps each; 0 for a round
+    without a leader. Only the parameters its firmware has: one that ranges
+    to a single initiator keeps none."""
+    from .extension import _decoded_device_params
+
+    devices = ext._require_protocol().devices
+    by_mac = {anchor.mac: anchor.system_id for anchor in anchors}
+    values: dict[int, dict[str, int]] = {}
+    for anchor in anchors:
+        device = devices.get(anchor.system_id)
+        params = _decoded_device_params(device, _COMMIT_READS) if device else {}
+        values[anchor.system_id] = {
+            reference: _reference_mm(
+                measurements, by_mac.get(params.get(leader, 0), 0), anchor.system_id
+            )
+            for leader, reference in _LEADERS
+            if reference in params
+        }
+    return values
+
+
 async def write_locations(
-    ext: "RtlsExtension", anchors: Sequence[Anchor], values: Mapping[int, str]
+    ext: "RtlsExtension", anchors: Sequence[Anchor], plan: Plan
 ) -> dict[str, dict[str, Any]]:
-    """Writes every anchor its value at once; the ``results`` of the commit.
-    A write counts when its ack is accepted and echoes the value."""
+    """Writes every anchor its references and then its position, all
+    anchors at once; the ``results`` of the commit. A write counts when its
+    ack is accepted and echoes the value. An anchor that misses a reference
+    is not given its position: it would advertise the new survey and check
+    its range against the old one's reference."""
     results: dict[str, dict[str, Any]] = {}
 
-    async def write(anchor: Anchor) -> None:
-        value = values[anchor.system_id]
+    async def written(
+        anchor: Anchor, name: str, value: Any, kind: str, what: str
+    ) -> Optional[str]:
         try:
-            ack = await ext.set_param(
-                anchor.system_id, LOC_PARAM, value, "custom", exact=True
-            )
+            ack = await ext.set_param(anchor.system_id, name, value, kind, exact=True)
         except trio.TooSlowError:
-            detail = f"{anchor.name}: no answer"
+            return f"{anchor.name}: no answer"
         except KeyError:
-            detail = f"{anchor.name} is offline"
-        else:
-            if ack["accepted"]:
-                results[str(anchor.system_id)] = {"written": "changed"}
-                return
-            detail = f"{anchor.name} refused its position"
-        results[str(anchor.system_id)] = {"written": "failed", "detail": detail}
+            return f"{anchor.name} is offline"
+        return None if ack["accepted"] else f"{anchor.name} refused its {what}"
+
+    async def write(anchor: Anchor) -> None:
+        detail = None
+        for name, value in plan.references[anchor.system_id].items():
+            detail = detail or await written(
+                anchor, name, value, "uint32", "range reference"
+            )
+        value = plan.values[anchor.system_id]
+        detail = detail or await written(anchor, LOC_PARAM, value, "custom", "position")
+        results[str(anchor.system_id)] = (
+            {"written": "changed"}
+            if detail is None
+            else {"written": "failed", "detail": detail}
+        )
 
     async with trio.open_nursery() as nursery:
         for anchor in anchors:
