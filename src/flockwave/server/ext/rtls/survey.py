@@ -424,9 +424,7 @@ class Survey:
         # Count the parallel writes inside this budget. The preceding reads
         # take at most 2 s and Control waits 30 s for the whole commit.
         deadline = trio.current_time() + link_timeout(ext, run.ids, CONFIRM_TIMEOUT)
-        results = commit["results"] = await write_locations(
-            ext, run.anchors, plan.values
-        )
+        results = commit["results"] = await write_locations(ext, run.anchors, plan)
         self._notify()
         written = {
             anchor.system_id

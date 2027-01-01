@@ -96,6 +96,10 @@ __all__ = ("construct", "description", "schema")
 #: default timeout for a single-parameter read/write transaction, in seconds
 DEFAULT_PARAM_TIMEOUT = 5.0
 
+#: seconds without an answer after which a parameter read, or a tag's sleep
+#: or wake request, is sent again
+PARAM_RESEND_AFTER = 1.0
+
 #: default timeout for a full parameter list transaction, in seconds
 DEFAULT_PARAM_LIST_TIMEOUT = 10.0
 
@@ -786,8 +790,8 @@ class RtlsExtension(Extension):
     async def get_param(
         self, system_id: int, name: str, *, timeout: float = DEFAULT_PARAM_TIMEOUT
     ) -> dict[str, Any]:
-        """Reads a single parameter from a device; returns a
-        ``{"value", "type"}`` dict.
+        """Reads a single parameter from a device, asking again while no
+        answer comes; returns a ``{"value", "type"}`` dict.
 
         Raises KeyError if the device is unknown and trio.TooSlowError
         if the device does not answer within the timeout."""
@@ -796,9 +800,8 @@ class RtlsExtension(Extension):
             request = protocol.request_param_read(system_id, name)
             if request is None:
                 raise KeyError(system_id)
-            await self._send(*request)
 
-            with trio.fail_after(timeout):
+            async def wait_for_value() -> dict[str, Any]:
                 while True:
                     event = await events.receive()
                     if (
@@ -812,6 +815,12 @@ class RtlsExtension(Extension):
                             ),
                             "type": param_type_to_name(event.data["type"]),
                         }
+
+            with trio.fail_after(timeout):
+                while True:
+                    await self._send(*request)
+                    with trio.move_on_after(PARAM_RESEND_AFTER):
+                        return await wait_for_value()
 
     async def set_param(
         self,
@@ -1048,14 +1057,20 @@ class RtlsExtension(Extension):
         shortly after the ack, so a sleep request is read back after
         ``settle`` seconds. On hardware a woken tag reboots shortly after
         the ack (to re-initialize the power-cycled UWB module) and drops
-        off the network for a few seconds."""
+        off the network for a few seconds. The firmware acts on a change of
+        the parameter only, so the write may arrive twice."""
         request = 1 if sleeping else 0
         # `timeout` bounds the whole transaction (write + settle + readback),
         # not each parameter operation separately, so a caller's deadline
         # holds.
         with trio.fail_after(timeout + settle):
             ack = await self.set_param(
-                system_id, SLEEP_PARAM, request, "uint8", timeout=timeout
+                system_id,
+                SLEEP_PARAM,
+                request,
+                "uint8",
+                timeout=timeout,
+                resend_after=PARAM_RESEND_AFTER,
             )
             if not ack["accepted"]:
                 return {
@@ -2781,16 +2796,13 @@ STATS_BODY_FIELDS: tuple[tuple[str, str, Callable[[float], Any]], ...] = (
     # the survey ID of the position an anchor's session advertises, and the
     # one a tag's table follows
     ("sid", "surveyId", _survey_id_or_none),
-    # an anchor's live range to its stored initiator minus the one its
-    # survey measured; absent while it has no reading. As reported: the
-    # warning compares it with a bound, and a rounded 0.08004 would not warn
-    # where the anchor's own ring does.
+    # an anchor's worst live range to an initiator minus the one its survey
+    # measured there, and that initiator's UWB MAC; absent while it has no
+    # reading. As reported: the warning compares it with a bound, and a
+    # rounded 0.08004 would not warn where the anchor's own ring does.
     ("rdev", "rangeDeviationM", float),
-    ("rdev2", "rangeDeviation2M", float),
-    *(
-        (name, key, int if digits is None else _rounded(digits))
-        for name, key, digits in TAG_SURVEY_STATS
-    ),
+    ("rdevmac", "rangeDeviationInitiatorMac", int),
+    *((name, key, int) for name, key in TAG_SURVEY_STATS),
     ("rstc", "resetCause", int),
     # cluster-clock sync freshness (fleet-verify clock rule and the UI)
     ("clkok", "clockSyncOk", bool),

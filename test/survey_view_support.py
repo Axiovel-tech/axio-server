@@ -48,7 +48,6 @@ TAG_STATS = {
     "sid": 1.0,
     "anuse": 4.0,
     "anexc": 0.0,
-    "sdrift": 0.02,
     "antbl": antbl(1, row=0),
 }
 
