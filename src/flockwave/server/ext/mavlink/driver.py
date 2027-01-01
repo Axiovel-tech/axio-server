@@ -605,6 +605,7 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         command_type: FlightCommandType = "flight",
         *,
         resumable: bool = False,
+        follow_up: Callable[[MAVLinkUAV], Awaitable[None]] | None = None,
     ) -> dict[MAVLinkUAV, Any]:
         """Broadcasts a flight command, which supersedes the previous one of
         each given UAV, and returns the result of each UAV as described at
@@ -624,6 +625,9 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             command_type: see `_send_flight_command()`; an arm command is never
                 sent to a UAV that is not connected
             resumable: see `_send_flight_command()`
+            follow_up: sends the second part of the command, if it has one, to a
+                single UAV that accepted the broadcast; a newer command cancels
+                it as well
         """
         issued = {
             uav: self._issue_flight_command(uav, command_type, resumable=resumable)
@@ -644,19 +648,31 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
                 if acks is None:
                     self._settle_flight_command(uav, command)
                 elif result is not None:
+                    if follow_up is not None and result == MAVResult.ACCEPTED:
+                        continue
                     accepted = result in (MAVResult.ACCEPTED, MAVResult.UNSUPPORTED)
                     self._settle_flight_command(uav, command, refused=not accepted)
                 elif not uav.is_connected and uav not in replacing:
                     # Not sent again, so the previous command stays in force
                     self._settle_flight_command(uav, command, refused=True)
 
-        return self._results_of_broadcast(
+        results = self._results_of_broadcast(
             uavs,
             acks,
             description,
             lambda uav: send_single(uav, issued=issued[uav]),
             send_to_disconnected=replacing,
         )
+        if follow_up is not None:
+            for uav, result in acks.items():
+                if uav in issued and result == MAVResult.ACCEPTED:
+                    results[uav] = self._send_flight_command(
+                        uav,
+                        partial(follow_up, uav),
+                        issued=issued[uav],
+                        resumable=resumable,
+                    )
+        return results
 
     def create_uav(self, id: str) -> "MAVLinkUAV":
         """Creates a new UAV that is to be managed by this driver.
@@ -1276,8 +1292,10 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         # hardcoding the ArduCopter mode numbers here. If we wanted to do this
         # properly, we would not be able to broadcast because different UAVs
         # may have different autopilots and the mode numbers might be different.
-        # BRAKE (17) holds position and altitude without reading the RC sticks;
-        # POSHOLD followed a throttle stick left at the bottom down to the floor.
+        # BRAKE (17) stops the drones, see `MAVLinkUAV.hold_position()`; each one
+        # is then put in GUIDED on its own address. GUIDED must not be broadcast:
+        # a drone that missed BRAKE on its way to a "fly to" target would accept
+        # it and fly on.
         base_mode, mode, submode = MAVModeFlag.CUSTOM_MODE_ENABLED, 17, 0
 
         return await self._broadcast_flight_command(
@@ -1294,6 +1312,7 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
             ),
             partial(self._send_hover_signal_single, transport=transport),
             resumable=True,
+            follow_up=lambda uav: uav.set_mode("guided", channel=channel),
         )
 
     async def _send_hover_signal_single(
@@ -1306,7 +1325,7 @@ class MAVLinkDriver(UAVDriver["MAVLinkUAV"]):
         channel = transport_options_to_channel(transport)
         await self._send_flight_command(
             uav,
-            partial(uav.set_mode, "brake", channel=channel),
+            partial(uav.hold_position, channel=channel),
             issued=issued,
             resumable=True,
         )
@@ -2995,6 +3014,19 @@ class MAVLinkUAV(UAVBase[MAVLinkDriver]):
         )
         if not success:
             raise RuntimeError("Failed to remove show file")
+
+    async def hold_position(self, *, channel: str = Channel.PRIMARY) -> None:
+        """Stops the UAV with ArduPilot's BRAKE mode, then makes it keep its
+        place with GUIDED, entered without a target.
+
+        BRAKE lets a drone that is nearly still drift away. GUIDED keeps its
+        place, but ArduPilot ignores a request for the mode it is already in, so
+        on its own it would not stop a drone that flies to a target in GUIDED.
+        Neither reads the throttle stick; POSHOLD followed one left at the bottom
+        down to the floor.
+        """
+        await self.set_mode("brake", channel=channel)
+        await self.set_mode("guided", channel=channel)
 
     def get_flight_mode_numbers(self, mode: int | str) -> tuple[int, int, int]:
         """Returns the base mode, custom mode and submode of the given mode.
