@@ -1,23 +1,23 @@
-"""Sleep and wake of an anchor (X-RTLS-SLEEP): a SLEEP write whose
-acknowledgement is the answer.
+"""Anchor sleep and wake via X-RTLS-SLEEP.
 
 The anchor refuses a request it would not act on now (PARAM_ACK_FAILED) and
 otherwise takes it as a request; its ``powerState`` then shows the
 transition (rtls-link-zephyr docs/reference/anchor-power-path.md). The server
-neither waits for the transition nor reads SLEEP back.
+returns on acknowledgement. A wake can also be confirmed by an observed
+transition to operating if the acknowledgement was lost.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import trio
 from rtlslink.protocol import RtlsDevice
 
 if TYPE_CHECKING:
     from .extension import RtlsExtension
 
 __all__ = (
-    "ANCHOR_WRITE_TIMEOUT",
     "lacks_param",
     "set_anchor_sleep",
     "sleep_error",
@@ -25,8 +25,12 @@ __all__ = (
 
 SLEEP_PARAM = "SLEEP"
 
-#: timeout of the SLEEP write's acknowledgement, in seconds
-ANCHOR_WRITE_TIMEOUT = 5.0
+# A sleeping station can miss a unicast wake. Space retries beyond the
+# roughly one-second listen interval, within one overall write deadline.
+WAKE_RETRY_INTERVAL = 1.5
+WAKE_TIMEOUT = 15.0
+WAKE_REPORT_GRACE = 3.0
+SLEEP_TIMEOUT = 5.0
 
 #: MAV_PARAM_EXT_ACK FAILED: how the firmware refuses a SLEEP write
 PARAM_ACK_FAILED = 2
@@ -53,14 +57,18 @@ def lacks_param(device: RtlsDevice, name: str) -> bool:
 
 
 async def set_anchor_sleep(
-    ext: "RtlsExtension", system_id: int, sleeping: bool, *, timeout: float
+    ext: "RtlsExtension",
+    system_id: int,
+    sleeping: bool,
+    *,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Writes an anchor's SLEEP and returns the answer of its
-    acknowledgement. ``sleeping`` is None: the anchor's ``powerState`` says
-    when it gets there.
+    """Request anchor sleep or wake and report acceptance.
 
-    Raises KeyError for an unknown device and trio.TooSlowError when the
-    acknowledgement does not arrive within ``timeout`` seconds."""
+    An anchor reports its actual state through ``powerState``. Keep
+    ``sleeping`` unset even when telemetry confirms a missed wake ACK.
+    Raises KeyError for an unknown device or trio.TooSlowError when the
+    request cannot be confirmed before its deadline."""
     device = ext._require_protocol().devices.get(system_id)
     if device is None:
         raise KeyError(system_id)
@@ -68,9 +76,23 @@ async def set_anchor_sleep(
         return sleep_error(
             sleeping, "the anchor has no sleep mode (no SLEEP parameter)"
         )
-    ack = await ext.set_param(
-        system_id, SLEEP_PARAM, int(sleeping), "uint8", timeout=timeout
-    )
+    if sleeping:
+        ack = await ext.set_param(
+            system_id,
+            SLEEP_PARAM,
+            1,
+            "uint8",
+            timeout=SLEEP_TIMEOUT if timeout is None else timeout,
+        )
+    else:
+        ack = await _wake(ext, device, timeout)
+        if ack is None:
+            return {
+                "requested": False,
+                "accepted": True,
+                "sleeping": None,
+                "detail": "wake confirmed by operating state",
+            }
     if ack["accepted"]:
         return {
             "requested": sleeping,
@@ -81,6 +103,55 @@ async def set_anchor_sleep(
     if ack["result"] != PARAM_ACK_FAILED:
         return sleep_error(sleeping, f"parameter write rejected (code {ack['result']})")
     return sleep_error(sleeping, _refusal(ext, system_id, sleeping))
+
+
+async def _wake(
+    ext: "RtlsExtension", device: RtlsDevice, timeout: float | None
+) -> dict[str, Any] | None:
+    """Return the write acknowledgement, or None for a wake proven by telemetry."""
+    system_id = device.system_id
+    before = ext._power_state(system_id)
+    started = trio.current_time()
+    limit = WAKE_TIMEOUT if timeout is None else min(timeout, WAKE_TIMEOUT)
+    try:
+        ack = await ext.set_param(
+            system_id,
+            SLEEP_PARAM,
+            0,
+            "uint8",
+            timeout=limit,
+            exact=True,
+            resend_after=WAKE_RETRY_INTERVAL,
+        )
+    except trio.TooSlowError:
+        ack = None
+
+    # An anchor refuses a duplicate start. After a lost ACK, its reply can
+    # beat the first power report after reboot. Never retry a refusal.
+    if (
+        before in ("asleep", "standby")
+        and trio.current_time() - started >= WAKE_RETRY_INTERVAL
+        and (ack is None or ack["result"] == PARAM_ACK_FAILED)
+    ):
+        # No more writes. Allow a few health periods for a reboot, without
+        # extending an explicit deadline supplied by the caller.
+        deadline = trio.current_time() + WAKE_REPORT_GRACE
+        if timeout is not None:
+            deadline = min(deadline, started + timeout)
+        with ext._subscribed_events() as events:
+            with trio.move_on_at(deadline):
+                while ext._power_state(system_id) != "operating":
+                    await events.receive()
+        current = ext._require_protocol().devices.get(system_id)
+        if (
+            current is not None
+            and current.address == device.address
+            and ext._power_state(system_id) == "operating"
+        ):
+            return None
+    if ack is None:
+        raise trio.TooSlowError
+    return ack
 
 
 def _refusal(ext: "RtlsExtension", system_id: int, sleeping: bool) -> str:

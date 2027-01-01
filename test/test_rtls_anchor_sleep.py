@@ -296,3 +296,141 @@ async def test_role_unknown_is_not_commanded(dialect, builder, hub):
         "not commanded",
     }
     assert anchor.params["SLEEP"][0] == bytes([0])  # nothing was written
+
+
+async def test_wake_retries_missing_requests(dialect, builder, hub, autojump_clock):
+    anchor = FakeAnchor(dialect, "asleep")
+    ext = await _extension(dialect, anchor)
+    send = ext._send
+    attempts = []
+
+    async def lose_first_two(payload, address):
+        assert address == anchor.address
+        attempts.append(trio.current_time())
+        if len(attempts) == 3:
+            await send(payload, address)
+
+    ext._send = lose_first_two
+    result = await _sleep(ext, builder, hub, False)
+
+    assert result["accepted"]
+    assert result["sleeping"] is None
+    assert [t - attempts[0] for t in attempts] == [0, 1.5, 3]
+
+
+@pytest.mark.parametrize(
+    ("sleeping", "timeout", "attempts"),
+    [(False, None, 10), (False, 60, 10), (False, 2, 2), (True, None, 1)],
+)
+async def test_only_wake_retries_and_respects_the_write_deadline(
+    dialect, builder, hub, autojump_clock, sleeping, timeout, attempts
+):
+    anchor = FakeAnchor(dialect, "operating" if sleeping else "asleep")
+    ext = await _extension(dialect, anchor)
+    sends = []
+
+    async def lose_all(payload, address):
+        sends.append(trio.current_time())
+
+    ext._send = lose_all
+    body = {} if timeout is None else {"timeout": timeout}
+    result = await _sleep(ext, builder, hub, sleeping, **body)
+
+    assert not result["accepted"]
+    assert len(sends) == attempts
+    assert sends[-1] - sends[0] < min(timeout or 15, 15)
+
+
+@pytest.mark.parametrize("reply_to_retry", [True, False])
+async def test_wake_can_be_confirmed_despite_a_lost_ack(
+    dialect, builder, hub, autojump_clock, reply_to_retry
+):
+    anchor = FakeAnchor(dialect, "standby")
+    ext = await _extension(dialect, anchor)
+    send = ext._send
+
+    async def lose_acceptance(payload, address):
+        if anchor.power == "standby":
+            anchor.handle(payload)
+            anchor.power = "operating"
+            anchor.set_result = PARAM_ACK_FAILED
+            await anchor.report(ext)
+        elif reply_to_retry:
+            await send(payload, address)
+
+    ext._send = lose_acceptance
+    entry = await _sleep(ext, builder, hub, False)
+
+    assert entry["accepted"]
+    assert entry["detail"] == "wake confirmed by operating state"
+    assert entry["sleeping"] is None
+
+
+async def test_operating_before_the_request_does_not_confirm_a_timeout(
+    dialect, builder, hub, autojump_clock
+):
+    anchor = FakeAnchor(dialect, "operating")
+    ext = await _extension(dialect, anchor)
+    anchor.respond_to_set = False
+
+    assert not (await _sleep(ext, builder, hub, False))["accepted"]
+
+
+@pytest.mark.parametrize("final_state", ["operating", "asleep"])
+async def test_retry_refusal_can_precede_the_first_health_report(
+    dialect, builder, hub, autojump_clock, nursery, final_state
+):
+    """The first start worked but its ACK was lost. After reboot, a second
+    start can be refused before the ground sees the new power state."""
+    anchor = FakeAnchor(dialect, "asleep")
+    ext = await _extension(dialect, anchor)
+    send = ext._send
+    attempts = 0
+
+    async def report_after_rejoin():
+        await trio.sleep(1)
+        anchor.power = final_state
+        await anchor.report(ext)
+
+    async def rejoin(payload, address):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            anchor.handle(payload)
+            ext._stats[DEVICE_SYSID]["stale"] = True
+        else:
+            anchor.set_result = PARAM_ACK_FAILED
+            await send(payload, address)
+            nursery.start_soon(report_after_rejoin)
+
+    ext._send = rejoin
+    result = await _sleep(ext, builder, hub, False)
+
+    assert result["accepted"] is (final_state == "operating")
+    assert attempts == 2
+
+
+async def test_lost_wake_ack_can_be_confirmed_after_the_last_retry(
+    dialect, builder, hub, autojump_clock, nursery
+):
+    """The radio comes back after the write deadline. No more writes
+    should be sent while waiting for the first operating report."""
+    anchor = FakeAnchor(dialect, "asleep")
+    ext = await _extension(dialect, anchor)
+    sends = []
+
+    async def lose_all(payload, address):
+        sends.append(trio.current_time())
+
+    async def delayed_report():
+        await trio.sleep(17)
+        anchor.power = "operating"
+        await anchor.report(ext)
+
+    ext._send = lose_all
+    nursery.start_soon(delayed_report)
+    result = await _sleep(ext, builder, hub, False)
+
+    assert result["accepted"]
+    assert len(sends) == 10
+    assert sends[-1] - sends[0] < 15
