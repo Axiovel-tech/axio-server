@@ -109,7 +109,9 @@ async def test_a_cell_where_it_was_surveyed_locks_at_once(
     assert _steps_sent(cell) == before + len(TIERS)
 
 
-async def test_a_flat_cell_says_it_cannot_check_heights(cell, builder, hub):
+async def test_a_flat_cell_says_it_cannot_check_heights(
+    cell, builder, hub, autojump_clock
+):
     _surveyed_moved(cell, 203, down=-0.3)
 
     body = await _lock(cell.ext, builder, hub, resurvey=True)
@@ -129,7 +131,7 @@ async def test_a_flat_cell_says_it_cannot_check_heights(cell, builder, hub):
     ],
 )
 async def test_an_anchor_carried_sideways_warns_at_the_two_bounds(
-    cell, builder, hub, moved, code, detail
+    cell, builder, hub, moved, code, detail, autojump_clock
 ):
     _surveyed_moved(cell, 203, east=moved)
 
@@ -166,7 +168,9 @@ async def test_a_moved_origin_or_x_anchor_is_the_one_blamed(
     ]
 
 
-async def test_too_many_moved_anchors_fail_the_check(cell, builder, hub):
+async def test_too_many_moved_anchors_fail_the_check(
+    cell, builder, hub, autojump_clock
+):
     _surveyed_moved(cell, 203, east=0.5)
     _surveyed_moved(cell, 204, north=0.5)
 
@@ -178,7 +182,7 @@ async def test_too_many_moved_anchors_fail_the_check(cell, builder, hub):
     ]
 
 
-async def test_a_poor_measurement_is_named_as_such(cell, builder, hub):
+async def test_a_poor_measurement_is_named_as_such(cell, builder, hub, autojump_clock):
     cell.error[(201, 203)] = cell.error[(203, 201)] = 0.3
 
     body = await _lock(cell.ext, builder, hub, resurvey=True)
@@ -190,7 +194,9 @@ async def test_a_poor_measurement_is_named_as_such(cell, builder, hub):
     assert not [code for code, _, _ in codes if code.startswith("resurvey-moved")]
 
 
-async def test_without_the_option_nothing_is_measured(cell, builder, hub):
+async def test_without_the_option_nothing_is_measured(
+    cell, builder, hub, autojump_clock
+):
     cell.positions[203] = (4.2, 3.5, 0.0)
     before = _steps_sent(cell)
 
@@ -199,7 +205,7 @@ async def test_without_the_option_nothing_is_measured(cell, builder, hub):
     assert _steps_sent(cell) == before
 
 
-async def test_a_check_that_cannot_run_is_a_warning(cell, builder, hub):
+async def test_a_check_that_cannot_run_is_a_warning(cell, builder, hub, autojump_clock):
     fly_drone(cell.ext, armed=True)
 
     body = await _lock(cell.ext, builder, hub, resurvey=True)
@@ -212,7 +218,9 @@ async def test_a_check_that_cannot_run_is_a_warning(cell, builder, hub):
     assert body["result"] == "locked"
 
 
-async def test_a_check_waits_for_no_anchor_being_updated(cell, builder, hub):
+async def test_a_check_waits_for_no_anchor_being_updated(
+    cell, builder, hub, autojump_clock
+):
     cell.ext._ota_jobs[203] = {"id": 203, "status": "running", "progress": 0.5}
 
     body = await _lock(cell.ext, builder, hub, resurvey=True)
@@ -227,7 +235,7 @@ async def test_a_check_waits_for_no_anchor_being_updated(cell, builder, hub):
 
 
 async def test_an_update_cannot_start_on_an_anchor_a_check_took_meanwhile(
-    cell, builder, hub, tmp_path
+    cell, builder, hub, tmp_path, autojump_clock
 ):
     image = tmp_path / "anchor.bin"
     image.write_bytes(b"image")
@@ -252,7 +260,9 @@ async def test_an_update_cannot_start_on_an_anchor_a_check_took_meanwhile(
     assert not cell.ext.ota_running(203)
 
 
-async def test_a_measurement_that_fails_is_a_warning(cell, builder, hub):
+async def test_a_measurement_that_fails_is_a_warning(
+    cell, builder, hub, autojump_clock
+):
     cell.refusing.add(203)
 
     body = await _lock(cell.ext, builder, hub, resurvey=True)
@@ -283,7 +293,7 @@ async def test_an_anchor_storing_no_frame_fails_the_check(
     )
 
 
-async def test_the_held_survey_is_left_as_it_was(cell, builder, hub):
+async def test_the_held_survey_is_left_as_it_was(cell, builder, hub, autojump_clock):
     # a fit the operator has not committed
     await measure(cell, builder, hub)
     await trio.sleep(1)
@@ -300,7 +310,7 @@ async def test_the_held_survey_is_left_as_it_was(cell, builder, hub):
 
 
 async def test_while_the_check_measures_a_survey_and_a_lock_are_refused(
-    cell, builder, hub
+    cell, builder, hub, autojump_clock
 ):
     cell.collect_s = 1.0
     answers = {}
@@ -329,7 +339,9 @@ async def test_while_the_check_measures_a_survey_and_a_lock_are_refused(
     assert not cell.ext._survey.involves(203)
 
 
-async def test_a_cancelled_check_still_returns_the_anchors(cell, builder, hub):
+async def test_a_cancelled_check_still_returns_the_anchors(
+    cell, builder, hub, autojump_clock
+):
     cell.collect_s = 1.0
     ended = len(cell.sent(203, "0000"))
 
@@ -340,7 +352,9 @@ async def test_a_cancelled_check_still_returns_the_anchors(cell, builder, hub):
     assert cell.ext._survey.busy is None
 
 
-async def test_a_range_check_warning_from_before_the_check_is_kept(cell, builder, hub):
+async def test_a_range_check_warning_from_before_the_check_is_kept(
+    cell, builder, hub, autojump_clock
+):
     await cell.report([204], rdev=0.25)
     cell.collect_s = 1.0
     answers = {}
@@ -364,7 +378,9 @@ async def test_a_range_check_warning_from_before_the_check_is_kept(cell, builder
     ]
 
 
-async def test_one_anchor_warns_once_of_the_graver_finding(cell, builder, hub):
+async def test_one_anchor_warns_once_of_the_graver_finding(
+    cell, builder, hub, autojump_clock
+):
     await cell.report([203], rdev=0.1)
     _surveyed_moved(cell, 203, east=0.3)
 
@@ -405,7 +421,7 @@ async def test_an_anchor_the_check_did_not_measure_is_named(
     ]
 
 
-async def test_resurvey_must_be_a_flag(cell, builder, hub):
+async def test_resurvey_must_be_a_flag(cell, builder, hub, autojump_clock):
     body = await _lock(cell.ext, builder, hub, resurvey="yes")
 
     assert body["reason"] == "Invalid resurvey: expected true or false"
