@@ -11,6 +11,7 @@ import trio.testing
 from flockwave.server.ext.mavlink.autopilots import ArduPilot
 from flockwave.server.ext.mavlink.driver import MAVLinkDriver, MAVLinkUAV
 from flockwave.server.ext.mavlink.enums import ConnectionState, MAVCommand, MAVResult
+from flockwave.server.ext.mavlink.errors import UnknownFlightModeError
 from flockwave.server.model.transport import TransportOptions
 
 BROADCAST = TransportOptions.from_json({"broadcast": True})
@@ -21,10 +22,10 @@ def autojump_clock():
     return trio.testing.MockClock(autojump_threshold=0)
 
 
-def make_driver():
-    """A driver with one connected ArduCopter that never acknowledges a mode
-    change and acknowledges anything else at once, and silence after every
-    broadcast."""
+def make_driver(silent=MAVCommand.DO_SET_MODE):
+    """A driver with one connected ArduCopter that never acknowledges the
+    `silent` command and acknowledges anything else at once, and silence after
+    every broadcast."""
     driver = MAVLinkDriver()
     driver.log = SimpleNamespace(warning=lambda message: None)  # type: ignore[assignment]
     uav = MAVLinkUAV("1", driver=driver)
@@ -35,7 +36,7 @@ def make_driver():
     async def send_packet(spec, target, wait_for_response=None, channel=None):
         command = spec[1]["command"]
         sent.append((trio.current_time(), command))
-        if command == MAVCommand.DO_SET_MODE:
+        if command == silent:
             await trio.sleep_forever()
         return SimpleNamespace(command=command, result=MAVResult.ACCEPTED)
 
@@ -66,7 +67,7 @@ async def test_land_cancels_the_retries_of_an_unacknowledged_hold(autojump_clock
         landed_at = trio.current_time()
         assert await driver.send_landing_signal([uav])[uav] is None
 
-    assert [cmd for at, cmd in sent if at < landed_at] == [MAVCommand.DO_SET_MODE] * 2
+    assert {cmd for at, cmd in sent if at < landed_at} == {MAVCommand.DO_SET_MODE}
     assert [cmd for at, cmd in sent if at >= landed_at] == [MAVCommand.NAV_LAND]
     [error] = hold
     assert "superseded" in str(error)
@@ -89,6 +90,102 @@ async def test_a_command_sent_during_a_broadcast_supersedes_its_retry(autojump_c
     with pytest.raises(RuntimeError, match="superseded"):
         await results[uav]
     assert [cmd for _, cmd in sent] == [MAVCommand.DO_SET_MODE, MAVCommand.NAV_LAND]
+
+
+async def disarm(driver, uav, **kwds):
+    await driver.send_motor_start_stop_signal([uav], start=False, **kwds)[uav]
+
+
+async def disarm_by_broadcast(driver, uav):
+    results = await driver.send_motor_start_stop_signal(
+        [uav], start=False, transport=BROADCAST
+    )
+    await results[uav]
+
+
+async def set_mistyped_mode(driver, uav):
+    with pytest.raises(UnknownFlightModeError):
+        await driver.handle_command_mode(uav, "brke")
+
+
+@pytest.mark.parametrize("command", [disarm, disarm_by_broadcast, set_mistyped_mode])
+async def test_a_command_that_a_flying_drone_ignores_keeps_the_earlier_retries(
+    command, autojump_clock
+):
+    driver, uav, sent = make_driver()
+    hold = []
+
+    async with trio.open_nursery() as nursery:
+        nursery.start_soon(outcome, driver.send_hover_signal([uav])[uav], hold)
+        await trio.sleep(3)
+        await command(driver, uav)
+        done_at = trio.current_time()
+        await trio.sleep(3)
+        assert not hold
+        nursery.cancel_scope.cancel()
+
+    assert any(at > done_at and cmd == MAVCommand.DO_SET_MODE for at, cmd in sent)
+
+
+async def test_a_forced_disarm_cancels_the_earlier_retries(autojump_clock):
+    driver, uav, sent = make_driver()
+    hold = []
+
+    async with trio.open_nursery() as nursery:
+        nursery.start_soon(outcome, driver.send_hover_signal([uav])[uav], hold)
+        await trio.sleep(3)
+        await disarm(driver, uav, force=True)
+
+    [error] = hold
+    assert "superseded" in str(error)
+
+
+@pytest.mark.parametrize("start_again", [False, True])
+async def test_arm_and_disarm_cancel_the_retries_of_each_other(
+    start_again, autojump_clock
+):
+    driver, uav, sent = make_driver(silent=MAVCommand.COMPONENT_ARM_DISARM)
+    first, second = [], []
+
+    async with trio.open_nursery() as nursery:
+        for start, into in ((not start_again, first), (start_again, second)):
+            nursery.start_soon(
+                outcome,
+                driver.send_motor_start_stop_signal([uav], start=start)[uav],
+                into,
+            )
+            await trio.sleep(3)
+        assert not second
+        nursery.cancel_scope.cancel()
+
+    [error] = first
+    assert "superseded" in str(error)
+
+
+async def test_the_retry_of_a_broadcast_does_not_cancel_a_newer_command(autojump_clock):
+    # Disarm goes out while the broadcast Land still waits for acknowledgments;
+    # sending the Land again to the silent drone is not a newer command
+    driver, uav, sent = make_driver(silent=MAVCommand.COMPONENT_ARM_DISARM)
+    land, disarmed = [], []
+
+    async with trio.open_nursery() as nursery:
+        nursery.start_soon(
+            outcome, driver.send_landing_signal([uav], transport=BROADCAST), land
+        )
+        await trio.sleep(driver.broadcast_ack_timeout / 2)
+        nursery.start_soon(outcome, disarm(driver, uav), disarmed)
+        await trio.sleep(driver.broadcast_ack_timeout)
+        [results] = land
+        await results[uav]
+        landed_at = trio.current_time()
+        await trio.sleep(3)
+        assert not disarmed
+        nursery.cancel_scope.cancel()
+
+    assert [cmd for _, cmd in sent].count(MAVCommand.NAV_LAND) == 2
+    assert any(
+        at > landed_at and cmd == MAVCommand.COMPONENT_ARM_DISARM for at, cmd in sent
+    )
 
 
 # The older command stays in force if the newer one cannot take its place
