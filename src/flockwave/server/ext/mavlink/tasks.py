@@ -19,8 +19,12 @@ async def check_uavs_alive(
     uavs: list[MAVLinkUAV], signal, log, *, delay: float = 0.5, timeout: float = 5
 ) -> None:
     """Worker task that runs in the background and checks whether we are
-    receiving heartbeats for all the UAVs in the given UAV array. Updates the
+    receiving messages from all the UAVs in the given UAV array. Updates the
     `is_connected` flags of the UAVs accordingly.
+
+    A UAV connects with a heartbeat. It stays connected as long as any of its
+    periodic status messages arrive, so that a few lost heartbeats in a row on a
+    bad link do not count as a disconnection.
 
     Parameters:
         uavs: the list of UAVs to check. THe list may be mutable; it is iterated
@@ -30,8 +34,8 @@ async def check_uavs_alive(
             periodic summary of the status of active UAVs. This is typically
             meant for communication with Skybrush Sidekick.
         delay: number of seconds to wait between consecutive checks
-        timeout: number of seconds to wait after a heartbeat to consider a UAV
-            as disconnected
+        timeout: number of seconds to wait after the last heartbeat or status
+            message to consider a UAV as disconnected
     """
     state_summaries: dict[str, list[int | None]] = defaultdict(_create_state_summary)
 
@@ -41,7 +45,12 @@ async def check_uavs_alive(
         for uav in uavs:
             heartbeat_age = uav.get_age_of_message(MAVMessageType.HEARTBEAT, now)
             if uav.is_connected:
-                if heartbeat_age >= timeout:
+                silence = min(
+                    heartbeat_age,
+                    uav.get_age_of_message(MAVMessageType.SYS_STATUS, now),
+                    uav.get_age_of_drone_show_status(now),
+                )
+                if silence >= timeout:
                     uav.notify_disconnection()
             else:
                 if heartbeat_age < timeout:

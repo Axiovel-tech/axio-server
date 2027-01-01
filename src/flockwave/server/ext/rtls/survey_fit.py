@@ -17,7 +17,7 @@ Pure: numpy only, no device I/O and nothing of the server's runtime.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import combinations, product
 from typing import Any
@@ -36,6 +36,7 @@ __all__ = (
     "SurveyFitError",
     "fit_survey",
     "frame_refusal",
+    "skip_refusal",
 )
 
 #: a direction with fewer inliers or a smaller valid share is not used
@@ -197,8 +198,10 @@ class AnchorFit:
 
 @dataclass(frozen=True)
 class PairFit:
-    """One pair the fit used. ``ab`` is the range ``b`` measured while ``a``
-    initiated; the residual is the fitted distance minus ``range_m``."""
+    """One pair with a usable range. ``ab`` is the range ``b`` measured while
+    ``a`` initiated; the residual is the fitted distance minus ``range_m``. A
+    ``skipped`` pair took no part in the fit: its residual shows how far its
+    range is off the positions the other pairs give."""
 
     a: int
     b: int
@@ -207,10 +210,11 @@ class PairFit:
     ba: DirectedRange | None
     fitted_m: float
     residual_m: float
+    skipped: bool = False
 
     @property
     def json(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "a": self.a,
             "b": self.b,
             "rangeM": _metres(self.range_m),
@@ -219,6 +223,9 @@ class PairFit:
             "fittedM": _metres(self.fitted_m),
             "residualM": _metres(self.residual_m),
         }
+        if self.skipped:
+            result["skipped"] = True
+        return result
 
 
 @dataclass(frozen=True)
@@ -291,6 +298,27 @@ def frame_refusal(frame: Frame, anchors: Sequence[int]) -> str | None:
         return "An upper anchor cannot be level with the origin"
     if frame.y_positive in (frame.origin, frame.x_axis):
         return "The anchor at y > 0 cannot be on the x axis"
+    return None
+
+
+def skip_refusal(
+    skip: Collection[tuple[int, int]], anchors: Sequence[int]
+) -> str | None:
+    """Why the fit cannot leave out these pairs of the group, or ``None``:
+    every anchor keeps the links the gate needs to locate it."""
+    outside = sorted({anchor for pair in skip for anchor in pair} - set(anchors))
+    if outside:
+        return f"A skipped pair names anchor {outside[0]}, which is not in the survey"
+    left_out = {frozenset(pair) for pair in skip}
+    for anchor in sorted(anchors):
+        others = [other for other in anchors if other != anchor]
+        links = sum(frozenset((anchor, other)) not in left_out for other in others)
+        needed = min(3, len(others))
+        if links < needed:
+            return (
+                f"Skipping pairs leaves anchor {anchor} with {links} of the"
+                f" {needed} links a position needs"
+            )
     return None
 
 
@@ -533,7 +561,8 @@ class _Problem:
 
     def variants(self, start: np.ndarray) -> Iterator[np.ndarray]:
         """The start, every exchange of two anchors, and each anchor
-        reflected through the plane of the three nearest anchors it ranged."""
+        reflected through the plane of the three nearest anchors it ranged
+        that are not in one line."""
         yield start
         for i, j in combinations(range(self.count), 2):
             exchanged = start.copy()
@@ -545,17 +574,18 @@ class _Problem:
                 for k, (a, b) in enumerate(zip(self.first, self.second))
                 if i in (a, b)
             )
-            if len(ranged) < 3:
-                continue
-            base, second, third = (start[other] for _, other in ranged[:3])
-            normal = np.cross(second - base, third - base)
-            length = np.linalg.norm(normal)
-            if length < 1e-9:
-                continue
-            normal /= length
-            reflected = start.copy()
-            reflected[i] -= 2.0 * ((start[i] - base) @ normal) * normal
-            yield reflected
+            for base, second, third in combinations(
+                (start[other] for _, other in ranged), 3
+            ):
+                normal = np.cross(second - base, third - base)
+                length = np.linalg.norm(normal)
+                if length < 1e-9:
+                    continue
+                normal /= length
+                reflected = start.copy()
+                reflected[i] -= 2.0 * ((start[i] - base) @ normal) * normal
+                yield reflected
+                break
 
     def uncertainty(self, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Per anchor: the predicted standard deviation of its position, and
@@ -708,10 +738,13 @@ def _pair_gate(
     anchors: tuple[int, ...],
     measurements: Mapping[tuple[int, int], DirectedRange],
     pairs: Sequence[PairFit],
+    left_out: Collection[frozenset[int]],
 ) -> tuple[list[GateEntry], list[GateEntry]]:
     fitted = {(pair.a, pair.b): pair for pair in pairs}
     blocked, warnings = [], []
     for a, b in combinations(anchors, 2):
+        if frozenset((a, b)) in left_out:
+            continue
         directions = [
             (a, b, measurements.get((a, b))),
             (b, a, measurements.get((b, a))),
@@ -742,8 +775,9 @@ def _gate(
     reports: Mapping[int, AnchorFit],
     reasons: Mapping[int, str],
     rms: float,
+    left_out: Collection[frozenset[int]],
 ) -> tuple[tuple[GateEntry, ...], tuple[GateEntry, ...]]:
-    blocked, warnings = _pair_gate(anchors, measurements, pairs)
+    blocked, warnings = _pair_gate(anchors, measurements, pairs, left_out)
     for anchor in anchors:
         report = reports[anchor]
         if report.links < min(3, len(anchors) - 1):
@@ -828,6 +862,7 @@ def fit_survey(
     *,
     placement: Mapping[int, Sequence[float]] | None = None,
     stored: Mapping[int, Sequence[float]] | None = None,
+    skip: Collection[tuple[int, int]] = (),
 ) -> SurveyFit:
     """Fits the positions of a surveyed group and grades the result.
 
@@ -841,16 +876,22 @@ def fit_survey(
         stored: the ``(x, y, z)`` each anchor stores today, where it does.
             They start the fit when there is no placement and every anchor
             has one.
+        skip: pairs the fit and the gate leave out, either way round. A
+            skipped pair with a range is still reported.
 
     Raises:
-        SurveyFitError: the frame does not fit the group, or there is
-            nothing to start from.
+        SurveyFitError: the frame does not fit the group, a skipped pair
+            leaves an anchor too few links, or there is nothing to start
+            from.
     """
     anchors = tuple(anchors)
-    refusal = frame_refusal(frame, anchors)
+    refusal = frame_refusal(frame, anchors) or skip_refusal(skip, anchors)
     if refusal:
         raise SurveyFitError(refusal)
-    problem = _Problem(anchors, frame, _pair_ranges(anchors, measurements))
+    left_out = {frozenset(pair) for pair in skip}
+    ranges = _pair_ranges(anchors, measurements)
+    used = {pair: r for pair, r in ranges.items() if frozenset(pair) not in left_out}
+    problem = _Problem(anchors, frame, used)
     start, reference, source, notes = _start(problem, anchors, placement, stored)
 
     solutions = _distinct([problem.descend(v) for v in problem.variants(start)])
@@ -869,22 +910,27 @@ def fit_survey(
 
     residual = problem.range_residuals(positions)
     rms = float(np.sqrt(np.mean(residual**2))) if len(residual) else 0.0
+    at = dict(zip(anchors, positions))
+    apart = {(a, b): float(np.linalg.norm(at[a] - at[b])) for a, b in ranges}
     pairs = tuple(
         PairFit(
             a=a,
             b=b,
-            range_m=float(problem.ranges[k]),
+            range_m=measured,
             ab=measurements.get((a, b)),
             ba=measurements.get((b, a)),
-            fitted_m=float(problem.ranges[k] + residual[k]),
-            residual_m=float(residual[k]),
+            fitted_m=apart[a, b],
+            residual_m=apart[a, b] - measured,
+            skipped=(a, b) not in used,
         )
-        for k, (a, b) in enumerate(problem.pairs)
+        for (a, b), measured in ranges.items()
     )
     reports, reasons = _anchor_fits(problem, anchors, positions, residual, stored)
     for i, why in undecided.items():
         reasons.setdefault(anchors[i], why)
-    blocked, warnings = _gate(anchors, measurements, pairs, reports, reasons, rms)
+    blocked, warnings = _gate(
+        anchors, measurements, pairs, reports, reasons, rms, left_out
+    )
     return SurveyFit(
         anchors=reports,
         pairs=pairs,

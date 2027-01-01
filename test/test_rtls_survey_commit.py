@@ -9,9 +9,10 @@ import pytest
 import trio
 from anchor_lock_support import _lock
 from cell_settings_support import _record_writes
+from rtls_support import set_fake_param
 from rtlslink.anchor_location import AnchorLocation, StoredLocation, encode_param
 from rtlslink.dialect import load_dialect
-from rtlslink.protocol import PARAM_TYPE_CUSTOM
+from rtlslink.protocol import PARAM_ACK_FAILED, PARAM_TYPE_CUSTOM
 from survey_support import (
     FLAT,
     LOC_PARAM,
@@ -29,7 +30,11 @@ from survey_support import (
 
 from flockwave.server.ext.rtls import survey as survey_module
 from flockwave.server.ext.rtls.extension import RtlsExtension, _stats_json
-from flockwave.server.ext.rtls.survey_commit import next_survey_id, write_locations
+from flockwave.server.ext.rtls.survey_commit import (
+    Plan,
+    next_survey_id,
+    write_locations,
+)
 from flockwave.server.ext.rtls.survey_group import Anchor
 from flockwave.server.message_hub import MessageHub
 from flockwave.server.model.builders import FlockwaveMessageBuilder
@@ -175,6 +180,65 @@ async def test_commit_writes_every_anchor_its_position_and_confirms(
     )
 
 
+REFERENCES = ("UWB_REF2_MM", "UWB_REF3_MM", "UWB_REF4_MM")
+
+
+async def _lead_rounds(cell, ids, leaders=(2, 3, 0)):
+    """The anchors ``ids`` run firmware with the leaders of rounds 1 to 3,
+    by UWB MAC, and hold references from an earlier survey."""
+    for system_id in ids:
+        device = cell.devices[system_id]
+        for index, mac in enumerate(leaders):
+            set_fake_param(device, f"UWB_INIT{index + 2}_MAC", mac, "uint16")
+        for name in REFERENCES:
+            set_fake_param(device, name, 1234, "uint32")
+        await cell.ext.get_param_list(system_id)
+
+
+def _references(cell, system_id):
+    params = cell.devices[system_id].params
+    return [int.from_bytes(params[name][0], "little") for name in REFERENCES]
+
+
+async def test_a_commit_writes_every_anchor_its_references_to_the_leaders(
+    cell, builder, hub, autojump_clock
+):
+    # B (202) and C (203) lead rounds 1 and 2; 204's firmware keeps no
+    # reference but row 0's
+    await _lead_rounds(cell, [201, 202, 203])
+    await measure(cell, builder, hub)
+
+    answer = await commit(cell, builder, hub)
+
+    assert answer["result"] == "committed"
+    # each the range the anchor measured in the step that leader led, none to
+    # itself or to a round without a leader
+    assert {system_id: _references(cell, system_id) for system_id in IDS[:3]} == {
+        201: [_range_mm(202, 201), _range_mm(203, 201), 0],
+        202: [0, _range_mm(203, 202), 0],
+        203: [_range_mm(202, 203), 0, 0],
+    }
+    assert not set(REFERENCES) & set(cell.devices[204].params)
+    assert cell.stored(204).reference_mm == _range_mm(201, 204)
+
+
+async def test_an_anchor_that_refuses_a_reference_is_not_given_its_position(
+    cell, builder, hub, autojump_clock
+):
+    await _lead_rounds(cell, [202])
+    cell.devices[202].set_result = PARAM_ACK_FAILED
+    await measure(cell, builder, hub)
+
+    answer = await commit(cell, builder, hub)
+
+    assert (answer["result"], answer["reason"]) == INCOMPLETE
+    assert answer["survey"]["commit"]["results"]["202"] == {
+        "written": "failed",
+        "detail": "RTLS anchor A1 refused its range reference",
+    }
+    assert 202 not in [system_id for system_id, _ in cell.locations]
+
+
 async def test_a_two_tier_cell_is_not_planar(
     dialect, nursery, builder, hub, autojump_clock
 ):
@@ -314,7 +378,6 @@ def _while_the_commit_reads(monkeypatch, happen):
 @pytest.mark.parametrize(
     "change, reason",
     [
-        ("moved", "Survey again"),
         ("lost", "Survey again"),
         ("locked", "Unlock the anchors first"),
         ("authorized", "A show is authorized"),
@@ -327,9 +390,7 @@ async def test_what_changes_while_the_commit_reads_still_refuses_it(
     await measure(cell, builder, hub)
 
     async def happen():
-        if change == "moved":
-            await cell.report([203], moved=1.0)
-        elif change == "lost":
+        if change == "lost":
             cell.lose(203)
         elif change == "locked":
             await cell.report([203], lock=1.0)
@@ -372,7 +433,8 @@ async def test_a_write_to_an_anchor_that_just_dropped_fails(cell, autojump_clock
     anchors = [Anchor(202, "A1", 2, True), Anchor(203, "A2", 3, True)]
     cell.lose(203)
 
-    results = await write_locations(cell.ext, anchors, {202: "", 203: ""})
+    plan = Plan(1, {202: "", 203: ""}, {202: {}, 203: {}}, {})
+    results = await write_locations(cell.ext, anchors, plan)
 
     assert results == {
         "202": {"written": "changed"},
@@ -401,7 +463,9 @@ async def test_the_survey_id_is_not_given_without_every_anchors_stored_one(
     assert cell.locations == []
 
     cell.devices[204].respond_to_read = True
-    answer = await commit(cell, builder, hub)
+    # 204's list is incomplete now: the reads of the initiators and references
+    # it does not show wait out their timeout before the writes go out
+    answer = await commit(cell, builder, hub, after=2.5)
     assert answer["result"] == "committed"
     assert answer["survey"]["commit"]["surveyId"] == 2
 
@@ -495,20 +559,6 @@ async def test_a_retry_brings_in_an_anchor_the_server_lost_and_found_again(
     assert (answer["result"], answer["reason"]) == ("committed", None)
     assert answer["survey"]["commit"]["surveyId"] == 1
     assert dict(cell.locations) == first
-
-
-async def test_a_retry_is_refused_once_an_anchor_moved(
-    cell, builder, hub, autojump_clock
-):
-    await measure(cell, builder, hub)
-    cell.location_silent.add(204)
-    await commit(cell, builder, hub)
-    cell.locations.clear()
-    cell.location_silent.clear()
-
-    await cell.report([202], moved=1.0)
-
-    assert await _commit_refusal(cell, builder, hub) == "Survey again"
 
 
 async def test_a_position_an_anchor_cannot_store_is_not_committed(
@@ -701,6 +751,76 @@ async def test_fit_refits_the_held_measurement_without_ranging(
     assert answer["survey"]["placement"] is None
 
 
+def _skipped(survey):
+    return [(pair["a"], pair["b"]) for pair in survey["pairs"] if pair.get("skipped")]
+
+
+async def test_skipped_pairs_are_echoed_and_kept_replaced_or_cleared_by_a_fit(
+    dialect, nursery, autojump_clock, builder, hub
+):
+    cell = await survey_cell(dialect, nursery, TIERS)
+    cell.error[203, 206] = cell.error[206, 203] = 1.5
+
+    survey = await measure(
+        cell, builder, hub, skipPairs=[[206, 203], [203, 206], [206, 203]]
+    )
+
+    assert survey["skipPairs"] == [[203, 206]]
+    assert _skipped(survey) == [(203, 206)]
+    assert survey["gate"] == {"blocked": [], "warnings": []}
+    pair = next(p for p in survey["pairs"] if p.get("skipped"))
+    assert pair["residualM"] == pytest.approx(-1.5, abs=1e-3)
+    for system_id, truth in TIERS.items():
+        fitted = survey["fit"]["anchors"][str(system_id)]
+        assert (fitted["x"], fitted["y"], fitted["z"]) == pytest.approx(truth, abs=1e-3)
+    assert survey["steps"] == 8 and len(survey["pairs"]) == 28
+
+    # without skipPairs a fit keeps them
+    answer = await request(cell, builder, hub, "fit")
+    assert answer["result"] == "fitted"
+    assert answer["survey"]["skipPairs"] == [[203, 206]]
+
+    # a list replaces them
+    answer = await request(
+        cell, builder, hub, "fit", skipPairs=[[207, 201], [203, 206], [201, 207]]
+    )
+    assert answer["result"] == "fitted"
+    assert answer["survey"]["skipPairs"] == [[201, 207], [203, 206]]
+    assert _skipped(answer["survey"]) == [(201, 207), (203, 206)]
+    assert answer["survey"]["fit"]["anchors"]["201"]["links"] == 6
+
+    # an empty list clears them, and the bias is back in the fit
+    answer = await request(cell, builder, hub, "fit", skipPairs=[])
+    survey = answer["survey"]
+    assert (answer["result"], survey["skipPairs"], _skipped(survey)) == (
+        "fitted",
+        [],
+        [],
+    )
+    assert ("pair", 203, 206) in _codes(survey["gate"]["warnings"])
+
+
+async def test_a_fit_that_cannot_skip_its_pairs_is_refused_and_the_held_one_stays(
+    cell, builder, hub, autojump_clock
+):
+    held = await measure(cell, builder, hub)
+
+    for skip, reason in (
+        ([[201, 209]], "A skipped pair names anchor 209, which is not in the survey"),
+        (
+            [[204, 202]],
+            "Skipping pairs leaves anchor 202 with 2 of the 3 links a position needs",
+        ),
+    ):
+        answer = await request(cell, builder, hub, "fit", skipPairs=skip)
+        assert (answer["result"], answer["reason"]) == ("refused", reason)
+        assert answer["survey"] == held
+
+    response = await request(cell, builder, hub, "fit", skipPairs=[[201, 201]])
+    assert response["type"] == "ACK-NAK"
+    assert cell.ext._survey.json == held
+
+
 async def test_a_fit_that_cannot_run_is_refused_and_the_held_one_stays(
     cell, builder, hub, autojump_clock
 ):
@@ -805,10 +925,6 @@ async def test_commit_is_refused_when_the_cell_changed_since_the_survey(
     cell, builder, hub, autojump_clock
 ):
     await measure(cell, builder, hub)
-    await cell.report([203], moved=1.0)
-    assert await _commit_refusal(cell, builder, hub) == "Survey again"
-
-    await measure(cell, builder, hub)
     cell.lose(203)
     assert await _commit_refusal(cell, builder, hub) == "Survey again"
 
@@ -827,12 +943,13 @@ async def test_an_anchor_that_came_back_since_the_survey_needs_a_new_one(
     assert await _commit_refusal(cell, builder, hub) == "Survey again"
 
 
-async def test_an_anchor_marked_moved_before_the_survey_can_be_committed(
+async def test_the_retired_moved_stat_of_older_firmware_refuses_nothing(
     cell, builder, hub, autojump_clock
 ):
     cell.stats[203] = {"moved": 1.0}
     await cell.report()
     await measure(cell, builder, hub)
+    await cell.report([202], moved=1.0)
     assert (await commit(cell, builder, hub))["result"] == "committed"
 
 
@@ -1062,8 +1179,8 @@ async def test_a_commit_is_refused_after_an_anchor_of_the_group_rebooted(
 ):
     await measure(cell, builder, hub)
 
-    # 203 was off and is back: one more boot, and its motion latch is new
-    await cell.report([203], boots=4.0, moved=0.0)
+    # 203 was off and is back: one more boot
+    await cell.report([203], boots=4.0)
 
     assert await _commit_refusal(cell, builder, hub) == REBOOTED
     assert cell.locations == []

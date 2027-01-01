@@ -16,7 +16,7 @@ from typing import cast
 import trio
 
 from ..flockwave_client import FlockwaveClient, Reply
-from .collect import CollectRequest
+from .collect import METHODS, CollectRequest
 from .runner import collect_with_status
 from .transport import DirectTransport
 
@@ -35,6 +35,7 @@ def summary(receipt: dict[str, object]) -> dict[str, object]:
     return {
         "complete": bool(receipt.get("complete")),
         "error": receipt.get("error"),
+        "selected": receipt.get("selected"),
         "files": {str(item["file"]): item["status"] for item in items},
         "log_disarmed": receipt.get("log_disarmed"),
         "receipt_path": receipt.get("receipt_path"),
@@ -71,7 +72,12 @@ def parser() -> argparse.ArgumentParser:
         help="existing directory; each vehicle gets a subdirectory",
     )
     pick = p.add_mutually_exclusive_group()
-    pick.add_argument("--latest", type=int, default=1, help="newest N logs (default 1)")
+    pick.add_argument(
+        "--latest",
+        type=int,
+        default=1,
+        help="newest N log files (default 1); one file can hold several flights",
+    )
     pick.add_argument(
         "--file", action="append", help="log file name, e.g. 00000042.BIN"
     )
@@ -80,6 +86,20 @@ def parser() -> argparse.ArgumentParser:
         "--min-battery-voltage",
         type=float,
         help="refuse to start or stop below this voltage; unset for USB power",
+    )
+    p.add_argument(
+        "--list",
+        action="store_true",
+        help="only report the selected files with sizes and times; "
+        "changes nothing on the flight controller",
+    )
+    p.add_argument(
+        "--method",
+        choices=METHODS,
+        default="mavftp",
+        help="bulk transfer: MAVFTP bursts (default, faster on the 2 Mbaud "
+        "tag link) or LOG_DATA messages; MAVFTP lists and checks the CRC32 "
+        "either way",
     )
     p.add_argument("--status-interval", type=float, default=5.0)
     p.add_argument("--host", default="127.0.0.1")
@@ -95,6 +115,8 @@ def request_for(args: argparse.Namespace, directory: Path) -> CollectRequest:
         latest=args.latest,
         files=tuple(args.file or ()),
         min_battery_voltage=args.min_battery_voltage,
+        method=args.method,
+        list_only=args.list,
     )
 
 
@@ -144,6 +166,8 @@ async def collect_through_server(args: argparse.Namespace) -> dict[str, dict]:
         "log_dir": args.log_dir,
         "min_battery_voltage": args.min_battery_voltage,
         "status_interval": args.status_interval,
+        "method": args.method,
+        "list_only": args.list,
     }
     uavs = list(dict.fromkeys(args.uav))
     body = {"type": "OBJ-CMD", "ids": uavs, "command": _COMMAND, "kwds": kwds}
