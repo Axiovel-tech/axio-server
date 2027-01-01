@@ -6,6 +6,7 @@ from .enums import MAVMissionResult
 
 __all__ = (
     "AutopilotNotIdentifiedError",
+    "CommandRefusedError",
     "MAVLinkExtensionError",
     "UnknownFlightModeError",
     "InvalidSigningKeyError",
@@ -17,6 +18,12 @@ __all__ = (
 
 class MAVLinkExtensionError(FlockwaveError):
     """Base class for all error classes related to the MAVLink extension."""
+
+    pass
+
+
+class CommandRefusedError(MAVLinkExtensionError):
+    """Error thrown when the UAV answered a command and did not accept it."""
 
     pass
 

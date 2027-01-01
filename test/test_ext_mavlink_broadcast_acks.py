@@ -54,7 +54,10 @@ def make_network(replying: dict[int, SimpleNamespace]):
     return network, sent
 
 
-async def test_replies_are_collected_even_when_they_beat_the_wait(autojump_clock):
+@pytest.mark.parametrize("silent_first", [False, True])
+async def test_replies_are_collected_even_when_they_beat_the_wait(
+    autojump_clock, silent_first
+):
     fast, silent = Drone(1), Drone(2)
     reply = ack(MAVCommand.NAV_LAND)
     network, sent = make_network({1: reply})
@@ -63,7 +66,7 @@ async def test_replies_are_collected_even_when_they_beat_the_wait(autojump_clock
     replies = await MAVLinkNetwork.broadcast_packet_and_collect_replies(
         network,  # type: ignore[arg-type]
         ("COMMAND_LONG", {}),
-        [fast, silent],
+        [silent, fast] if silent_first else [fast, silent],
         ("COMMAND_ACK", {"command": MAVCommand.NAV_LAND}),
         timeout=0.5,
         channel="primary",
@@ -155,7 +158,8 @@ async def test_broadcast_land_reports_each_drone_and_unicasts_the_silent_one():
     # The silent drone gets the command on its own address, as in unicast mode
     assert singles == []
     await results[silent]
-    assert singles == [("land", silent, {"transport": transport})]
+    [(command, drone, options)] = singles
+    assert (command, drone, options["transport"]) == ("land", silent, transport)
     [warning] = warnings
     assert "1 of 4 drones" in warning
     assert warning.endswith(": 4")
@@ -222,3 +226,42 @@ async def test_a_refused_disarm_is_the_result_of_the_shutdown():
 
     assert "TEMPORARILY_REJECTED" in str(results[drone])
     assert singles == []
+
+
+async def test_a_drone_that_cannot_power_itself_off_counts_as_stopped():
+    stopped, refused = Drone(1), Drone(2)
+    driver, _, singles, _ = make_driver(
+        [
+            {stopped: MAVResult.ACCEPTED, refused: MAVResult.ACCEPTED},
+            {stopped: MAVResult.UNSUPPORTED, refused: MAVResult.FAILED},
+        ]
+    )
+
+    results = await driver.send_shutdown_signal(
+        [stopped, refused],  # type: ignore[list-item]
+        transport=TransportOptions.from_json({"broadcast": True}),
+    )
+
+    assert results[stopped] is None
+    assert "FAILED" in str(results[refused])
+    assert singles == []
+
+
+async def test_one_drone_that_cannot_power_itself_off_counts_as_stopped():
+    driver = MAVLinkDriver()
+    drone = Drone(1)
+    calls: list = []
+
+    async def disarm(*, force: bool, **kwds):
+        calls.append(("disarm", force))
+
+    async def command(uav, command, *args, **kwds):
+        calls.append(command)
+        raise NotSupportedError
+
+    drone.disarm = disarm  # type: ignore[attr-defined]
+    driver.send_command_long = command  # type: ignore[method-assign]
+
+    await driver._send_shutdown_signal_single(drone)  # type: ignore[arg-type]
+
+    assert calls == [("disarm", True), MAVCommand.PREFLIGHT_REBOOT_SHUTDOWN]
