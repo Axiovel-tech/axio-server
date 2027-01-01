@@ -57,7 +57,6 @@ from .survey_request import (
     SkipPairs,
     frame_json,
     parse_frame,
-    parse_initiators,
     parse_placement,
     parse_skip_pairs,
     parse_start,
@@ -354,7 +353,6 @@ class Survey:
         return "fitted", None
 
     async def commit(self, body: dict[str, Any]) -> _Answer:
-        initiators = parse_initiators(body.get("initiators"))
         run = self._run
         if not self._is_current(body.get("revision")):
             return "refused", STALE
@@ -363,10 +361,7 @@ class Survey:
         if run is None or self.state != "ready" or run.fit is None:
             return "refused", "There is no fit to commit"
         fit = run.fit
-        # other initiators make another commit, not the missed one again
-        again = run.plan if run.plan and run.plan.serves(initiators) else None
-        retry = again is not None
-        reason = self._commit_refusal(run, fit, retry)
+        reason = self._commit_refusal(run, fit)
         if reason is not None:
             return "refused", reason
         if fit.blocked:
@@ -379,10 +374,10 @@ class Survey:
         try:
             try:
                 plan = await plan_commit(
-                    self._ext, run.anchors, fit, run.measurements, again, initiators
+                    self._ext, run.anchors, fit, run.measurements, run.plan
                 )
                 # the reads took time: what allowed the commit may be gone
-                reason = self._commit_refusal(run, fit, retry)
+                reason = self._commit_refusal(run, fit)
             except CommitRefused as ex:
                 reason = str(ex)
             else:
@@ -397,26 +392,24 @@ class Survey:
             return "refused", reason
         return ("committed", None) if committed else ("incomplete", INCOMPLETE)
 
-    def _commit_refusal(self, run: _Run, fit: SurveyFit, retry: bool) -> Optional[str]:
+    def _commit_refusal(self, run: _Run, fit: SurveyFit) -> Optional[str]:
         return commit_refusal(
             self._ext,
             run.anchors,
             fit,
             lost=run.lost,
             rebooted=[a.name for a in run.anchors if a.system_id in run.rebooted],
-            retry=retry,
+            retry=run.plan is not None,
         )
 
     async def _write_and_confirm(self, run: _Run, plan: Plan) -> bool:
-        """Writes every anchor of the group what the plan gives it and waits
-        until each reports the new survey ID; whether every anchor did both.
-        The ID is the one an anchor reports, never the -1 of a restart, which
-        a simulated anchor does not show."""
+        """Writes every anchor of the group its position and waits until
+        each reports the new survey ID; whether every anchor did both. The
+        ID is the one an anchor reports, never the -1 of a restart, which a
+        simulated anchor does not show."""
         ext, survey_id = self._ext, plan.survey_id
         running: list[int] = []
         commit = run.commit = {"surveyId": survey_id, "results": {}, "running": running}
-        if plan.initiators is not None:
-            commit |= plan.initiators.json
         self._notify()
         results = commit["results"] = await write_locations(ext, run.anchors, plan)
         self._notify()
