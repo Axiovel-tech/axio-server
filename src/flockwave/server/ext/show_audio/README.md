@@ -73,6 +73,16 @@ downmix, LTC mixed into the music).
   The log reports the measured start error and the end-of-track drift of the
   output device against the wall clock.
 
+## Testing the output
+
+`X-SHOW-AUDIO-TEST` plays the loaded track from its beginning, or beeps going
+left and right (10 s) if no track is loaded, so the sound system can be checked
+before the show. The test opens the same device with the same channels as the
+show; the LTC channel stays silent. It ends with the track, on
+`X-SHOW-AUDIO-STOP`, when the track is replaced or unloaded, or as soon as there
+is a show start to follow; while there is one whose music has not finished, a
+test is refused. `offsetMs` does not apply.
+
 ## Messages
 
 - `X-SHOW-AUDIO-UPLOAD` `{sha256, name, mediaType, size, offset, data}` —
@@ -83,9 +93,11 @@ downmix, LTC mixed into the music).
 - `X-SHOW-AUDIO-INF` `{}` — `{track: {sha256, name, mediaType, duration} |
   null, state: "idle" | "armed" | "playing" | "finished" | "stopped" |
   "error",
-  startTime, offsetMs, device, error, underflows}`; `underflows` counts the
+  startTime, offsetMs, device, error, underflows, test}`; `test` is true while
+  the output is being tested, `state` then being the test's; `underflows` counts the
   output underflows of the current stream. Also broadcast as a notification
   whenever it changes.
 - `X-SHOW-AUDIO-STOP` `{}` — stops playback now (operator abort).
+- `X-SHOW-AUDIO-TEST` `{}` — tests the output, see above.
 - `X-SHOW-AUDIO-SETCFG` `{offsetMs}` — sets the playback offset
   (|offsetMs| ≤ 10000).
