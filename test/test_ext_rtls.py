@@ -95,6 +95,28 @@ def autojump_clock():
     return trio.testing.MockClock(autojump_threshold=0)
 
 
+def lose_exchanges(extension, count: int, lost: str) -> list[float]:
+    """Makes the link lose the first ``count`` ``requests`` to the device or
+    ``answers`` from it; returns the list that collects the times when the
+    server sends something, counted from now."""
+    sent: list[float] = []
+    deliver, receive = extension._send, extension._process_datagram
+    start = trio.current_time()
+
+    async def send(payload, address):
+        sent.append(trio.current_time() - start)
+        if lost == "answers" or len(sent) > count:
+            await deliver(payload, address)
+
+    async def process(*args):
+        if lost == "requests" or len(sent) > count:
+            await receive(*args)
+
+    extension._send = send
+    extension._process_datagram = process
+    return sent
+
+
 async def test_run_without_app_fails_fast(dialect):
     """A standalone harness that forgets ext.app must fail loudly at
     run() instead of silently dropping every stats/OTA broadcast (a real
@@ -825,6 +847,47 @@ async def test_sleep_refused_by_arming_gate(
     assert entry["sleeping"] is False
     assert "refused" in entry["detail"]
     assert device.sleeping is False
+
+
+@pytest.mark.parametrize("lost", ["requests", "answers"])
+async def test_param_read_survives_lost_packets(
+    extension, device, autojump_clock, lost
+):
+    await discover(extension, device)
+    sent = lose_exchanges(extension, 2, lost)
+
+    result = await extension.get_param(DEVICE_SYSID, "SLEEP")
+
+    assert result == {"value": 0, "type": "uint8"}
+    assert sent == pytest.approx([0, 1, 2])
+
+
+async def test_param_read_gives_up_at_its_timeout(extension, device, autojump_clock):
+    await discover(extension, device)
+    sent = lose_exchanges(extension, 100, "requests")
+
+    start = trio.current_time()
+    with pytest.raises(trio.TooSlowError):
+        await extension.get_param(DEVICE_SYSID, "SLEEP", timeout=2.5)
+    assert trio.current_time() - start == pytest.approx(2.5)
+    assert len(sent) == 3
+
+
+@pytest.mark.parametrize("lost", ["requests", "answers"])
+@pytest.mark.parametrize("sleeping", [True, False])
+async def test_sleep_and_wake_survive_lost_packets(
+    extension, device, autojump_clock, sleeping, lost
+):
+    await discover(extension, device)
+    device.params["SLEEP"] = (bytes([not sleeping]), PARAM_TYPE_UINT8)
+    sent = lose_exchanges(extension, 2, lost)
+
+    result = await extension.set_sleep(DEVICE_SYSID, sleeping)
+
+    assert result["accepted"] is True
+    assert result["sleeping"] is sleeping
+    assert device.sleeping is sleeping
+    assert sent[:3] == pytest.approx([0, 1, 2])
 
 
 async def test_sleep_wake(extension, device, builder, hub, autojump_clock):

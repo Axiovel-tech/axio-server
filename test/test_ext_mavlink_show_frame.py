@@ -22,6 +22,7 @@ from flockwave.server.ext.mavlink.driver import MAVLinkUAV
 from flockwave.server.ext.mavlink.enums import MAVCommand, MAVModeFlag
 from flockwave.server.ext.mavlink.errors import ParameterNotFoundError
 from flockwave.server.ext.mavlink.show_slot import ShowUploadRefusedError
+from flockwave.server.model.commands import Progress
 
 VERSION = ("get", "SHOW_SLOT_VER")
 READ_BACK = ("get", "SHOW_PAD_OFS_Z")
@@ -83,6 +84,7 @@ class FakeDrone:
 
     async def write_show_slot(self, ftp, data):
         self._record("slot")
+        yield Progress(percentage=0)
 
     async def configure_geofence(self, geofence):
         self._record("geofence")
@@ -138,7 +140,8 @@ def uav(drone, monkeypatch) -> MAVLinkUAV:
 
 async def upload(uav: MAVLinkUAV, kind: str, **settings) -> None:
     if kind == "gdm":
-        await uav.upload_gdm_show(FLAT, {**CONFIG, **settings})
+        async for _ in uav.upload_gdm_show(FLAT, {**CONFIG, **settings}):
+            pass
     else:
         await uav.upload_show({**SKYC_SHOW, **settings})
 
