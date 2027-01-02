@@ -5,7 +5,7 @@ drone's MAVFTP session closed."""
 from types import SimpleNamespace
 
 import trio
-from pytest import fixture
+from pytest import fixture, mark
 
 from flockwave.server.commands import CommandExecutionManager
 from flockwave.server.ext.mavlink.driver import MAVLinkUAV
@@ -14,6 +14,7 @@ from flockwave.server.show.utils import crc32_mavftp
 
 TIME_LIMIT = 90
 SHOW = bytes(range(250)) * 120
+WITH_HEIGHT = {"amslReference": 100.5, "padHeightOffset": 0.1}
 CONFIG = {
     "coordinateSystem": {"type": "nwu", "origin": [2, 41], "orientation": "0"},
     "geofence": {"version": 1, "enabled": True, "polygons": [], "rallyPoints": []},
@@ -28,6 +29,7 @@ class SlowDrone:
         self.dies_after = dies_after
         self.file = b""
         self.opcodes: list[int] = []
+        self.removed_after: int | None = None
         self._answers: dict[int, tuple[float, bytes]] = {}
 
     async def send_packet(self, spec, target, **kwds):
@@ -70,14 +72,20 @@ def make_uav(monkeypatch):
         monkeypatch.setattr(uav, "_ensure_disarmed_for_show_upload", lambda: None)
         monkeypatch.setattr(uav, "_ensure_show_slot_supported", nothing)
         monkeypatch.setattr(uav, "_configure_show_frame_and_reload", nothing)
+        monkeypatch.setattr(uav, "_ensure_pad_height_checked", nothing)
+
+        async def remove_show():
+            drone.removed_after = drone.opcodes[-1]
+
+        monkeypatch.setattr(uav, "remove_show", remove_show)
         return uav
 
     return make
 
 
-async def start(manager, uav):
+async def start(manager, uav, **settings):
     status = manager.new()
-    upload = uav.upload_gdm_show(SHOW, CONFIG)
+    upload = uav.upload_gdm_show(SHOW, {**CONFIG, **settings})
     await manager.mark_as_clients_notified(status.id, upload)
     return status
 
@@ -133,3 +141,53 @@ async def test_upload_closed_between_updates_closes_the_session(
     await upload.aclose()
     assert not uav.mavftp_lock.locked()
     assert drone.opcodes[-1] == MAVFTPOpCode.RESET_SESSIONS
+
+
+async def test_cancelled_upload_with_a_height_removes_the_show_last(
+    manager, make_uav, autojump_clock
+):
+    drone = SlowDrone()
+    uav = make_uav(drone)
+    status = await start(manager, uav, **WITH_HEIGHT)
+    await trio.sleep(20)
+    manager.cancel(status.id)
+    await wait_for_end(manager, status, uav)
+    await trio.sleep(1)
+    assert status.was_cancelled_by_user
+    assert drone.removed_after == MAVFTPOpCode.RESET_SESSIONS
+
+
+async def test_timed_out_upload_with_a_height_removes_the_show(
+    manager, make_uav, autojump_clock
+):
+    drone = SlowDrone(dies_after=5000)
+    uav = make_uav(drone)
+    status = await start(manager, uav, **WITH_HEIGHT)
+    await wait_for_end(manager, status, uav)
+    await trio.sleep(1)
+    assert not status.finished
+    assert drone.removed_after == MAVFTPOpCode.RESET_SESSIONS
+
+
+@mark.parametrize("settings, removed", [(WITH_HEIGHT, True), ({}, False)])
+async def test_upload_closed_between_updates_removes_the_show_only_with_a_height(
+    make_uav, autojump_clock, settings, removed
+):
+    drone = SlowDrone()
+    uav = make_uav(drone)
+    upload = uav.upload_gdm_show(SHOW, {**CONFIG, **settings})
+    await anext(upload)
+    await upload.aclose()
+    assert not uav.mavftp_lock.locked()
+    assert (drone.removed_after == MAVFTPOpCode.RESET_SESSIONS) == removed
+
+
+async def test_slow_upload_with_a_height_outlasts_the_time_limit(
+    manager, make_uav, autojump_clock
+):
+    drone = SlowDrone()
+    uav = make_uav(drone)
+    status = await start(manager, uav, **WITH_HEIGHT)
+    assert await wait_for_end(manager, status, uav) > TIME_LIMIT
+    assert status.finished and not status.error
+    assert drone.removed_after is None

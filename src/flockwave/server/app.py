@@ -106,6 +106,12 @@ UAV_COMMAND_HANDLERS: dict[str, tuple[str, MessageBodyTransformationSpec]] = {
 NULL_HANDLER = (None, None)
 """Constant for a dummy UAV command handler that does nothing."""
 
+FEATURES = (
+    # a show upload takes `padHeightOffset` and checks it on the drone
+    "show_height_reference",
+)
+"""What clients check before they use it, sent in the response to SYS-VER."""
+
 
 class SkybrushServer(DaemonApp):
     """Main application object for the Axio Server."""
@@ -1327,7 +1333,11 @@ async def handle_SYS_TIME(message: FlockwaveMessage, sender: Client, hub: Messag
 
 @app.message_hub.on("SYS-VER")
 def handle_SYS_VER(message: FlockwaveMessage, sender: Client, hub: MessageHub):
-    return {"software": "skybrushd", "version": server_version}
+    return {
+        "software": "skybrushd",
+        "version": server_version,
+        "features": list(FEATURES),
+    }
 
 
 @app.message_hub.on("UAV-INF")
