@@ -48,6 +48,8 @@ class SurveyCell:
 
     def __init__(self, ext, devices, dialect, positions, nursery):
         self.ext = ext
+        self.leaders = (1,)
+        self.mute = set()
         self.nursery = nursery
         self.devices = devices
         self.dialect = dialect
@@ -127,6 +129,15 @@ class SurveyCell:
                 **stats,
             }
             await self.ext._on_stats(system_id, body, time.monotonic())
+            own = self.mac[system_id]
+            if system_id != first and not body.get("rnghz"):
+                continue
+            rows = [
+                {"peerMac": peer, "count": 35, "madM": 0.01}
+                for peer in self.leaders
+                if peer != own and (system_id, peer) not in self.mute
+            ]
+            self.ext._on_twr_summary(system_id, {"ranges": rows}, time.monotonic())
 
     async def asleep(self, *ids):
         """The anchors of ``ids`` sleep from now on: they run no session,
@@ -245,7 +256,7 @@ class SurveyCell:
         return [device._param_ack(LOC_PARAM, value.encode(), PARAM_TYPE_CUSTOM, 0)]
 
 
-async def survey_cell(dialect, nursery, positions=FLAT):
+async def survey_cell(dialect, nursery, positions=FLAT, leaders=(1,)):
     """An extension with the anchors of ``positions`` discovered, healthy and
     storing one cell in this order, its survey runs started in ``nursery``."""
     anchors = tuple(
@@ -257,6 +268,9 @@ async def survey_cell(dialect, nursery, positions=FLAT):
         for system_id in positions:
             device = devices[system_id]
             set_fake_param(device, "UWB_AN_COUNT", len(positions), "uint8")
+            for index in range(1, 4):
+                leader = leaders[index] if index < len(leaders) else 0
+                set_fake_param(device, f"UWB_INIT{index + 1}_MAC", leader, "uint16")
             for index in range(len(positions)):
                 set_fake_param(device, f"UWB_AN{index}_MAC", index + 1, "uint16")
             set_fake_param(device, LOC_PARAM, "", "custom")
@@ -265,6 +279,7 @@ async def survey_cell(dialect, nursery, positions=FLAT):
     ext, devices = await _cell(dialect, anchors=anchors, prepare=prepare)
     ext._nursery = nursery
     cell = SurveyCell(ext, devices, dialect, positions, nursery)
+    cell.leaders = leaders
     await cell.report()
     return cell
 
@@ -326,7 +341,8 @@ async def measure(cell, builder, hub, **body):
     body = {"anchors": list(cell.positions), "frame": TWO_TIERS} | body
     answer = await request(cell, builder, hub, "start", **body)
     assert answer["result"] == "started", answer["reason"]
-    await until(cell, "returning")
+    # A subset with every stored initiator asleep has no links to wait for.
+    await until(cell, "returning", "ready")
     await cell.report()
     await until(cell, "ready", "failed", "idle")
     return cell.ext._survey.json

@@ -184,13 +184,14 @@ REFERENCES = ("UWB_REF2_MM", "UWB_REF3_MM", "UWB_REF4_MM")
 
 
 async def _lead_rounds(cell, ids, leaders=(2, 3, 0)):
-    """The anchors ``ids`` run firmware with the leaders of rounds 1 to 3,
-    by UWB MAC, and hold references from an earlier survey."""
-    for system_id in ids:
+    """The whole cell runs the leaders of rounds 1 to 3, by UWB MAC. The
+    anchors ``ids`` also keep a reference to each, from an earlier survey."""
+    cell.leaders = (1, *(mac for mac in leaders if mac))
+    for system_id in IDS:
         device = cell.devices[system_id]
         for index, mac in enumerate(leaders):
             set_fake_param(device, f"UWB_INIT{index + 2}_MAC", mac, "uint16")
-        for name in REFERENCES:
+        for name in REFERENCES if system_id in ids else ():
             set_fake_param(device, name, 1234, "uint32")
         await cell.ext.get_param_list(system_id)
 
