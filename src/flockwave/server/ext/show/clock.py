@@ -66,12 +66,17 @@ class ClockSynchronizationHandler:
 
     The clock synchronization handler has an optional concept called "the point
     of no return". This is a threshold on the number of seconds on the secondary
-    clock. Once the running secondary clock has reached it, the secondary clock
-    freewheels on the server clock until the end of the show: the primary
-    clock stopping, losing its signal, jumping or restarting no longer stops or
-    moves it. Synchronizing again to the same primary clock and start keeps it
-    freewheeling; only a different start or clock, or stopping the
-    synchronization, changes it.
+    clock. Once the running secondary clock has reached it while the handler is
+    armed, the secondary clock freewheels on the server clock until the end of
+    the show: the primary clock stopping, losing its signal, jumping or
+    restarting no longer stops or moves it. Synchronizing again to the same
+    primary clock and start keeps it freewheeling; only a different start or
+    clock, disarming the handler or stopping the synchronization changes it.
+    """
+
+    armed: bool = False
+    """Whether the secondary clock freewheels from the point of no return. The
+    show arms the handler while it is authorized to start.
     """
 
     _enabled: bool = False
@@ -139,12 +144,14 @@ class ClockSynchronizationHandler:
 
     @property
     def freewheeling(self) -> bool:
-        """Whether the running secondary clock is between the point of no
-        return and the end of the show, where it ignores the primary clock.
+        """Whether the handler is armed and the running secondary clock is
+        between the point of no return and the end of the show, where it ignores
+        the primary clock.
         """
         clock = self._secondary_clock
         if (
             not self._enabled
+            or not self.armed
             or self.point_of_no_return_seconds is None
             or clock is None
             or not clock.running

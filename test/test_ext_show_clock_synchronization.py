@@ -24,7 +24,9 @@ def handler() -> ClockSynchronizationHandler:
 
 @fixture
 def handler_with_point_of_no_return() -> ClockSynchronizationHandler:
-    return ClockSynchronizationHandler(point_of_no_return_seconds=-10)
+    handler = ClockSynchronizationHandler(point_of_no_return_seconds=-10)
+    handler.armed = True
+    return handler
 
 
 def test_disable_and_stop(clocks: ClockPair, handler: ClockSynchronizationHandler):
@@ -249,6 +251,78 @@ def test_primary_clock_stop_before_point_of_no_return(
     assert not secondary.running
 
 
+def test_primary_clock_is_followed_beyond_the_point_of_no_return_until_armed(
+    clocks: ClockPair, handler_with_point_of_no_return: ClockSynchronizationHandler
+):
+    handler = handler_with_point_of_no_return
+    handler.armed = False
+    primary, secondary = clocks
+
+    now = time()
+    primary.start_time = now
+    handler.secondary_clock = secondary
+    handler.synchronize_to(primary, 5)
+    assert secondary.running
+
+    primary.start_time = now + 60
+    assert secondary.ticks_given_time(now) == -650
+
+    primary.start_time = now
+    handler.armed = True
+    primary.start_time = None
+    assert secondary.running
+    assert secondary.ticks_given_time(now) == -50
+
+
+def test_revoking_the_authorization_releases_the_show_clock():
+    """Timecode that stops during an authorized show does not stop the show
+    clock; revoking the authorization aborts and the show clock follows the
+    timecode again, so the next run of the timecode gives a new start."""
+    registry = ClockRegistry()
+    timecode = TimeElapsedSinceReferenceClock(id="mtc")
+    registry.add(timecode)
+
+    extension = DroneShowExtension()
+    extension.log = logging.getLogger("test")
+    apis = {
+        "clocks": SimpleNamespace(registry=registry),
+        "signals": SimpleNamespace(
+            get=lambda name: SimpleNamespace(send=lambda *args, **kwds: None)
+        ),
+    }
+    extension.app = SimpleNamespace(  # type: ignore
+        import_api=apis.__getitem__,
+        message_hub=SimpleNamespace(
+            create_notification=lambda body: body,
+            enqueue_broadcast_message=lambda message: None,
+        ),
+        request_to_send_SYS_MSG_message=lambda message, severity: None,
+    )
+    show_clock = ShowClock()
+    extension._clock = show_clock
+    extension._clock_sync.point_of_no_return_seconds = -12
+    extension._clock_sync.secondary_clock = show_clock
+
+    def configure(**start):
+        extension._config.update_from_json({"start": start, "duration": 60})
+        extension._on_config_updated(extension._config)
+
+    now = time()
+    configure(clock="mtc", time=105, method="auto", authorized=True)
+    timecode.reference_time = now - 100
+    assert extension._is_start_locked()
+    timecode.reference_time = None
+    assert show_clock.running
+
+    configure(authorized=False)
+    assert not extension._is_start_locked()
+    assert not show_clock.running
+
+    timecode.reference_time = now
+    assert show_clock.start_time is not None
+    assert abs(show_clock.start_time - (now + 105)) < 0.01
+
+
 def test_primary_clock_followed_again_after_end_of_show(
     clocks: ClockPair, handler_with_point_of_no_return: ClockSynchronizationHandler
 ):
@@ -286,6 +360,7 @@ def test_show_keeps_freewheeling_when_the_timecode_clock_is_gone():
     extension._clock = show_clock
     extension._clock_sync.point_of_no_return_seconds = -10
     extension._clock_sync.secondary_clock = show_clock
+    extension._clock_sync.armed = True
 
     extension._sync_show_clocks_to("mtc", 105, 60)
     start_time = show_clock.start_time
