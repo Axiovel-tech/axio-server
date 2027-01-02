@@ -629,17 +629,43 @@ async def test_scheduled_takeoff_manager_broadcasts_more_often_until_the_start(
     assert sum(15 <= at < 30 for at in times) == approx(75, abs=1)
     assert not any(at >= 30 for at in times)
 
-    # Drones are flying: a revocation is not sent, and a cleared start is sent
-    # with the next periodic broadcast only
-    manager.notify_config_changed(revoked(config))
-    await sleep(3)
-    assert len(broadcasts) == len(times)
 
-    manager.notify_start_time_changed(None)
-    await sleep(0.01)
-    assert len(broadcasts) == len(times)
-    await sleep(3)
-    assert len(broadcasts) == len(times) + 3
+async def test_scheduled_takeoff_manager_broadcasts_a_revocation_after_the_start(
+    manager: MockScheduledTakeoffManager,
+    broadcasts,
+    config: DroneShowConfiguration,
+    nursery,
+    autojump_clock,
+):
+    manager.notify_start_time_changed(30)
+    await nursery.start(manager.run)
+    await sleep(32.5)
+    assert all(at < 30 for at, _ in broadcasts)
+
+    manager.notify_config_changed(revoked(config))
+    await sleep(0.41)
+    late = [(at, sent) for at, sent in broadcasts if at >= 30]
+    assert late[0][0] <= 32.7
+    assert len(late) >= 2
+    for _, sent in late:
+        assert not sent.authorized
+        # The drones keep the start that they fly by
+        assert not sent.should_update_takeoff_time
+
+
+async def test_scheduled_takeoff_manager_sends_a_revocation_just_before_the_start(
+    manager: MockScheduledTakeoffManager,
+    broadcasts,
+    config: DroneShowConfiguration,
+    nursery,
+    autojump_clock,
+):
+    manager.notify_start_time_changed(30)
+    await nursery.start(manager.run)
+    await sleep(29.95)
+    manager.notify_config_changed(revoked(config))
+    await sleep(0.2)
+    assert not broadcasts[-1][1].authorized
 
 
 async def test_scheduled_takeoff_manager_limits_the_broadcasts_of_a_moving_start(
